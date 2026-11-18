@@ -5,9 +5,10 @@
 //! work, which is why pricing a whole chain runs on OS threads rather than
 //! on the async runtime.
 
-use crate::types::OptionKind;
+use crate::types::{OptionKind, OptionSeries, Price, SeriesId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{PI, SQRT_2};
+use std::thread;
 use thiserror::Error;
 
 /// Failures of the Black-Scholes model.
@@ -47,6 +48,23 @@ pub struct Greeks {
     pub vega: f64,
     /// Price change per year of time passing.
     pub theta: f64,
+}
+
+/// Market data shared by every series of a chain.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MarketParams {
+    pub spot: Price,
+    pub volatility: f64,
+    pub rate: f64,
+    pub now: Timestamp,
+}
+
+/// Model output for one series, in dollars.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SeriesQuote {
+    pub series: SeriesId,
+    pub theo: f64,
+    pub greeks: Greeks,
 }
 
 /// Standard normal cumulative distribution function.
@@ -189,6 +207,81 @@ pub fn implied_volatility(
     Ok(0.5 * (low + high))
 }
 
+/// Model inputs for one series under the given market.
+pub fn inputs_for(series: &OptionSeries, market: &MarketParams) -> BsInputs {
+    BsInputs {
+        spot: market.spot.to_dollars(),
+        strike: series.strike.to_dollars(),
+        time: market.now.years_until(series.expiry),
+        volatility: market.volatility,
+        rate: market.rate,
+    }
+}
+
+/// Theoretical price and greeks of one series.
+pub fn quote_series(
+    series: &OptionSeries,
+    market: &MarketParams,
+) -> Result<SeriesQuote, PricingError> {
+    let inputs = inputs_for(series, market);
+    Ok(SeriesQuote {
+        series: series.id,
+        theo: price(series.kind, &inputs)?,
+        greeks: greeks(series.kind, &inputs)?,
+    })
+}
+
+/// Prices every series one after the other on the calling thread.
+pub fn price_chain_sequential(
+    chain: &[OptionSeries],
+    market: &MarketParams,
+) -> Result<Vec<SeriesQuote>, PricingError> {
+    chain
+        .iter()
+        .map(|series| quote_series(series, market))
+        .collect()
+}
+
+/// Below this many series, starting threads costs more than it saves.
+/// A first guess, to be confirmed by a benchmark.
+pub const PARALLEL_THRESHOLD: usize = 2_000;
+
+/// Prices a chain, splitting it across `threads` OS threads when it is large
+/// enough to be worth it. Results keep the order of `chain`.
+pub fn price_chain(
+    chain: &[OptionSeries],
+    market: &MarketParams,
+    threads: usize,
+) -> Result<Vec<SeriesQuote>, PricingError> {
+    if threads <= 1 || chain.len() < PARALLEL_THRESHOLD {
+        return price_chain_sequential(chain, market);
+    }
+    price_chain_parallel(chain, market, threads)
+}
+
+/// Splits the chain into one contiguous chunk per thread. Scoped threads may
+/// borrow `chain` and `market`, so nothing is cloned or reference-counted.
+pub fn price_chain_parallel(
+    chain: &[OptionSeries],
+    market: &MarketParams,
+    threads: usize,
+) -> Result<Vec<SeriesQuote>, PricingError> {
+    let chunk_size = chain.len().div_ceil(threads.max(1)).max(1);
+    thread::scope(|scope| {
+        let workers: Vec<_> = chain
+            .chunks(chunk_size)
+            .map(|chunk| scope.spawn(move || price_chain_sequential(chunk, market)))
+            .collect();
+
+        let mut quotes = Vec::with_capacity(chain.len());
+        for worker in workers {
+            let chunk_quotes = worker.join().map_err(|_| PricingError::WorkerPanicked)??;
+            quotes.extend(chunk_quotes);
+        }
+        Ok(quotes)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,5 +396,53 @@ mod tests {
             ..TEXTBOOK
         };
         assert!(greeks(OptionKind::Call, &bad_spot).is_err());
+    }
+
+    fn chain(len: u64) -> Vec<OptionSeries> {
+        (0..len)
+            .map(|i| OptionSeries {
+                id: SeriesId::new(i),
+                kind: if i % 2 == 0 {
+                    OptionKind::Call
+                } else {
+                    OptionKind::Put
+                },
+                strike: Price::from_cents(5_000 + i * 10),
+                expiry: Timestamp::from_secs(86_400 * (1 + i % 90)),
+            })
+            .collect()
+    }
+
+    const MARKET: MarketParams = MarketParams {
+        spot: Price::from_cents(10_000),
+        volatility: 0.6,
+        rate: 0.0,
+        now: Timestamp::from_secs(0),
+    };
+
+    #[test]
+    fn parallel_and_sequential_pricing_agree() {
+        let chain = chain(1_001);
+        let sequential = price_chain_sequential(&chain, &MARKET).unwrap();
+        for threads in [1, 2, 3, 8, 5_000] {
+            let parallel = price_chain_parallel(&chain, &MARKET, threads).unwrap();
+            assert_eq!(parallel, sequential, "{threads} threads");
+        }
+    }
+
+    #[test]
+    fn empty_chain_prices_to_nothing() {
+        assert_eq!(price_chain_parallel(&[], &MARKET, 4), Ok(Vec::new()));
+        assert_eq!(price_chain(&[], &MARKET, 4), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn one_expired_series_fails_the_whole_chain() {
+        let mut chain = chain(10);
+        chain[4].expiry = MARKET.now;
+        assert_eq!(
+            price_chain_parallel(&chain, &MARKET, 4),
+            Err(PricingError::Expired)
+        );
     }
 }
