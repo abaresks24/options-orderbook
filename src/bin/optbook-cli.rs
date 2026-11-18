@@ -2,7 +2,8 @@
 //!
 //! It turns a command line into one HTTP request, using the same types as
 //! the server for the JSON in both directions. `watch` keeps the order book
-//! of a series on screen and refreshes it every second.
+//! of a series on screen and refreshes it every second. Started without a
+//! command, the client runs the same commands in an interactive shell.
 
 use optbook::api::{AccountResponse, DepositRequest, ErrorBody, OpenAccountRequest, SpotResponse};
 use optbook::book::BookDepth;
@@ -20,8 +21,9 @@ use std::time::Duration;
 use thiserror::Error;
 
 const USAGE: &str = "\
-usage: optbook-cli <command>
+usage: optbook-cli [command]
 
+  (no command)                                interactive shell, same commands
   spot                                         latest underlying price
   series                                       every series and its status
   list <call|put> <strike> <seconds>           list a series expiring in <seconds>
@@ -30,11 +32,14 @@ usage: optbook-cli <command>
   account <account>                            balances, locked collateral, positions
   book <series>                                the order book, once
   watch <series>                               the order book, live (Ctrl-C to stop)
-  order [account]                              place an order step by step, guided by questions
+  order <alias: trade> [account]               place an order step by step, guided by questions
   buy <account> <series> <quantity> [price]    limit order, or market order without a price
   sell <account> <series> <quantity> [price]
   cancel <order>                               cancel a resting order
-  trades                                       every trade so far
+  trades <alias: history>                      every trade so far
+
+In the interactive shell, `watch` redraws until Enter is pressed, `help`
+prints this list and `quit` leaves.
 
 Prices and cash are in dollars (2150.50). The server address is read from
 OPTBOOK_URL and defaults to http://127.0.0.1:3000.";
@@ -74,6 +79,7 @@ enum Command {
     Account(AccountId),
     Book(SeriesId),
     Watch(SeriesId),
+    Shell,
     Order(OrderDraft),
     GuidedOrder(Option<AccountId>),
     Cancel(OrderId),
@@ -137,7 +143,7 @@ fn parse_command(args: &[&str]) -> Result<Command, CliError> {
     match args {
         ["spot"] => Ok(Command::Spot),
         ["series"] => Ok(Command::Series),
-        ["trades"] => Ok(Command::Trades),
+        ["trades"] | ["history"] => Ok(Command::Trades),
         ["list", kind, strike, seconds] => Ok(Command::List {
             kind: match *kind {
                 "call" => OptionKind::Call,
@@ -172,12 +178,12 @@ fn parse_command(args: &[&str]) -> Result<Command, CliError> {
         ["account", id] => Ok(Command::Account(account(id)?)),
         ["book", id] => Ok(Command::Book(series(id)?)),
         ["watch", id] => Ok(Command::Watch(series(id)?)),
-        ["order"] => Ok(Command::GuidedOrder(None)),
-        ["order", id] => Ok(Command::GuidedOrder(Some(account(id)?))),
+        ["order"] | ["trade"] => Ok(Command::GuidedOrder(None)),
+        ["order", id] | ["trade", id] => Ok(Command::GuidedOrder(Some(account(id)?))),
         ["buy", rest @ ..] => parse_order(Side::Buy, rest),
         ["sell", rest @ ..] => parse_order(Side::Sell, rest),
         ["cancel", id] => Ok(Command::Cancel(OrderId::new(parse(id, "order")?))),
-        [] => Err(CliError::Usage("no command given".into())),
+        [] | ["shell"] => Ok(Command::Shell),
         [other, ..] => Err(CliError::Usage(format!(
             "unknown command or wrong arguments: `{other}`"
         ))),
@@ -386,6 +392,77 @@ async fn watch(client: &Client, series: SeriesId) -> Result<(), CliError> {
     }
 }
 
+/// The interactive shell: each line is parsed and run as if it had been
+/// given on the command line, until `quit` or end of input.
+async fn shell(client: &Client) -> Result<(), CliError> {
+    println!("optbook shell - `help` lists the commands, `quit` leaves.");
+    loop {
+        print!("ob> ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        match std::io::stdin().read_line(&mut line) {
+            // Zero bytes read means the input was closed (Ctrl-D).
+            Ok(0) | Err(_) => return Ok(()),
+            Ok(_) => {}
+        }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let outcome = match words.as_slice() {
+            [] => Ok(()),
+            ["quit"] | ["exit"] => return Ok(()),
+            ["help"] => {
+                println!("{USAGE}");
+                Ok(())
+            }
+            // Typing `shell` again would only recurse: say so instead.
+            ["shell"] => {
+                println!("already in the shell");
+                Ok(())
+            }
+            // Inside the shell, the live view stops on Enter instead of
+            // running until Ctrl-C.
+            ["watch", id] => {
+                let watched = SeriesId::new(parse(id, "series")?);
+                watch_until_enter(client, watched).await
+            }
+            _ => match parse_command(&words) {
+                Ok(command) => run(client, command).await,
+                Err(error) => Err(error),
+            },
+        };
+        // An error in the shell is printed, not fatal: the next line
+        // can fix it.
+        if let Err(error) = outcome {
+            eprintln!("error: {error}");
+        }
+    }
+}
+
+/// The live view of a series, refreshed every second until Enter is
+/// pressed. The terminal input is read on a blocking thread: stdin is
+/// not async.
+async fn watch_until_enter(client: &Client, series: SeriesId) -> Result<(), CliError> {
+    println!("watching series {series}, press Enter to stop");
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    let mut enter = tokio::task::spawn_blocking(|| {
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    });
+    loop {
+        tokio::select! {
+            _ = &mut enter => break,
+            _ = ticker.tick() => {
+                let screen = live_screen(client, series).await?;
+                // "\x1b[2J" clears the terminal, "\x1b[H" moves the cursor home.
+                print!("\x1b[2J\x1b[H{screen}");
+                // Without a newline at the end, the text must be flushed by hand.
+                let _ = std::io::stdout().flush();
+            }
+        }
+    }
+    println!("back in the shell");
+    Ok(())
+}
+
 /// Asks a question on the terminal, again and again until `understand`
 /// accepts the answer.
 fn ask<T>(question: &str, understand: impl Fn(&str) -> Result<T, CliError>) -> Result<T, CliError> {
@@ -506,6 +583,9 @@ async fn guided_order(client: &Client, account: Option<AccountId>) -> Result<(),
 
 async fn run(client: &Client, command: Command) -> Result<(), CliError> {
     match command {
+        // Dispatched by `main` instead: calling the shell from here would
+        // create a cycle with `shell`, which calls `run` for each line.
+        Command::Shell => {}
         Command::Spot => {
             let response: SpotResponse = client.get("/spot").await?;
             println!("{}", response.spot);
@@ -590,7 +670,11 @@ async fn main() -> ExitCode {
         Err(_) => DEFAULT_URL.to_owned(),
     };
 
+    // The shell knows how to loop by itself, so it is dispatched here
+    // rather than inside `run`: `run` would call the shell, the shell
+    // would call `run`, and async fns do not allow that cycle.
     let outcome = match parse_command(&args) {
+        Ok(Command::Shell) => shell(&Client::new(base)).await,
         Ok(command) => run(&Client::new(base), command).await,
         Err(error) => Err(error),
     };
@@ -624,6 +708,25 @@ mod tests {
             parse_command(&["cancel", "7"]).unwrap(),
             Command::Cancel(OrderId::new(7))
         );
+    }
+
+    #[test]
+    fn a_bare_invocation_or_shell_starts_the_interactive_shell() {
+        assert_eq!(parse_command(&[]).unwrap(), Command::Shell);
+        assert_eq!(parse_command(&["shell"]).unwrap(), Command::Shell);
+    }
+
+    #[test]
+    fn trade_and_history_are_aliases() {
+        assert_eq!(
+            parse_command(&["trade"]).unwrap(),
+            Command::GuidedOrder(None)
+        );
+        assert_eq!(
+            parse_command(&["trade", "4"]).unwrap(),
+            Command::GuidedOrder(Some(AccountId::new(4)))
+        );
+        assert_eq!(parse_command(&["history"]).unwrap(), Command::Trades);
     }
 
     #[test]
@@ -681,8 +784,7 @@ mod tests {
     #[test]
     fn mistakes_are_usage_errors() {
         for args in [
-            &[][..],
-            &["fly"],
+            &["fly"][..],
             &["book"],
             &["book", "three"],
             &["buy", "2", "3"],
