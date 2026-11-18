@@ -3,6 +3,7 @@ name = "optbook"
 version = "0.1.0"
 edition = "2021"
 description = "Off-chain order book and matching engine for fully collateralized European options"
+default-run = "optbook"
 
 [dependencies]
 axum = "0.8"
