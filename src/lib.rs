@@ -9,6 +9,7 @@
 // No `unwrap()` or `expect()` outside of tests: errors must be handled.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod api;
 pub mod book;
 pub mod engine;
 pub mod exchange;
