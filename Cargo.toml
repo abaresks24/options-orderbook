@@ -5,6 +5,15 @@ edition = "2021"
 description = "Off-chain order book and matching engine for fully collateralized European options"
 default-run = "optbook"
 
+# Only the criterion benches run under `cargo bench`.
+[lib]
+bench = false
+
+[[bin]]
+name = "optbook"
+path = "src/main.rs"
+bench = false
+
 [dependencies]
 axum = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -16,5 +25,11 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 
 [dev-dependencies]
+criterion = "0.5"
+pprof = { version = "0.15", features = ["flamegraph", "criterion"] }
 # `test-util` lets tests pause the clock instead of really waiting.
 tokio = { version = "1", features = ["test-util"] }
+
+[[bench]]
+name = "matching"
+harness = false
