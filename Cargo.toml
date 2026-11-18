@@ -3,3 +3,8 @@ name = "optbook"
 version = "0.1.0"
 edition = "2021"
 description = "Off-chain order book and matching engine for cash-settled European options"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
