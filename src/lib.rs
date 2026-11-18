@@ -12,4 +12,5 @@
 pub mod book;
 pub mod exchange;
 pub mod ledger;
+pub mod pricing;
 pub mod types;
