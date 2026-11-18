@@ -16,5 +16,6 @@ pub mod exchange;
 pub mod feed;
 pub mod ledger;
 pub mod market_maker;
+pub mod persist;
 pub mod pricing;
 pub mod types;
