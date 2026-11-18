@@ -4,7 +4,18 @@
 //! is exactly what async is for.
 
 use crate::types::Price;
+use std::future::Future;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use thiserror::Error;
+use tokio::time::timeout;
+use tracing::{debug, warn};
+
+#[derive(Debug, Error)]
+pub enum FeedError {
+    #[error("price source did not answer in time")]
+    Timeout,
+}
 
 /// The latest known underlying price, shared between tasks.
 ///
@@ -42,6 +53,89 @@ impl Spot {
     }
 }
 
+/// Anything that can produce the current underlying price.
+///
+/// `fetch` is an async method written out in full: it returns a future, and
+/// that future must be `Send` because the feed runs under `tokio::spawn`,
+/// which may move a task from one thread to another.
+pub trait PriceSource: Send {
+    fn fetch(&mut self) -> impl Future<Output = Result<Price, FeedError>> + Send;
+}
+
+/// How long one fetch may take before it is abandoned.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Polls `source` forever and publishes each price. A failed fetch is logged
+/// and the previous price stays in place.
+pub async fn run<S: PriceSource>(mut source: S, spot: Spot, period: Duration) {
+    let mut ticker = tokio::time::interval(period);
+    loop {
+        ticker.tick().await;
+        match refresh(&mut source, &spot).await {
+            Ok(price) => debug!(%price, "underlying price updated"),
+            Err(error) => warn!(%error, "price fetch failed, keeping the last price"),
+        }
+    }
+}
+
+/// Fetches one price and publishes it. If the source takes too long, the
+/// fetch is cancelled: `timeout` drops its future, which stops it.
+pub async fn refresh<S: PriceSource>(source: &mut S, spot: &Spot) -> Result<Price, FeedError> {
+    let Ok(fetched) = timeout(FETCH_TIMEOUT, source.fetch()).await else {
+        return Err(FeedError::Timeout);
+    };
+    let price = fetched?;
+    spot.set(price);
+    Ok(price)
+}
+
+/// An offline price that moves by a small pseudo-random step on every fetch.
+/// Deterministic for a given seed, which makes it usable in tests and demos.
+#[derive(Debug)]
+pub struct RandomWalk {
+    price: Price,
+    state: u64,
+}
+
+impl RandomWalk {
+    pub fn new(start: Price, seed: u64) -> Self {
+        Self {
+            price: start,
+            // Xorshift must never start from zero.
+            state: seed.max(1),
+        }
+    }
+
+    /// Xorshift64: a tiny pseudo-random generator, good enough for a demo.
+    fn next_random(&mut self) -> u64 {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        self.state
+    }
+}
+
+impl PriceSource for RandomWalk {
+    async fn fetch(&mut self) -> Result<Price, FeedError> {
+        // A step between -0.10 % and +0.10 % of the current price.
+        let step = self.price.cents() / 1_000;
+        let offset = self.next_random() % (2 * step + 1);
+        let cents = (self.price.cents() + offset).saturating_sub(step).max(1);
+        self.price = Price::from_cents(cents);
+        Ok(self.price)
+    }
+}
+
+/// A price that never moves.
+#[derive(Debug)]
+pub struct Fixed(pub Price);
+
+impl PriceSource for Fixed {
+    async fn fetch(&mut self) -> Result<Price, FeedError> {
+        Ok(self.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,5 +157,47 @@ mod tests {
             .join()
             .unwrap();
         assert_eq!(spot.get(), Some(Price::from_cents(7)));
+    }
+
+    #[tokio::test]
+    async fn random_walk_is_deterministic_and_stays_close() {
+        let start = Price::from_cents(9_000_000);
+        let mut a = RandomWalk::new(start, 42);
+        let mut b = RandomWalk::new(start, 42);
+        let mut previous = start;
+        for _ in 0..1_000 {
+            let price = a.fetch().await.unwrap();
+            assert_eq!(price, b.fetch().await.unwrap());
+            let step = previous.cents() / 1_000;
+            assert!(price.cents().abs_diff(previous.cents()) <= step);
+            previous = price;
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_publishes_the_fetched_price() {
+        let spot = Spot::new();
+        let price = Price::from_cents(123);
+        assert_eq!(refresh(&mut Fixed(price), &spot).await.unwrap(), price);
+        assert_eq!(spot.get(), Some(price));
+    }
+
+    /// A source that never answers.
+    struct Stalled;
+
+    impl PriceSource for Stalled {
+        async fn fetch(&mut self) -> Result<Price, FeedError> {
+            std::future::pending().await
+        }
+    }
+
+    // With the clock paused, tokio jumps straight to the timeout.
+    #[tokio::test(start_paused = true)]
+    async fn slow_source_times_out_and_keeps_the_last_price() {
+        let spot = Spot::new();
+        spot.set(Price::from_cents(500));
+        let result = refresh(&mut Stalled, &spot).await;
+        assert!(matches!(result, Err(FeedError::Timeout)));
+        assert_eq!(spot.get(), Some(Price::from_cents(500)));
     }
 }
