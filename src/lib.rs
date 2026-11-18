@@ -19,4 +19,5 @@ pub mod ledger;
 pub mod market_maker;
 pub mod persist;
 pub mod pricing;
+pub mod server;
 pub mod types;
