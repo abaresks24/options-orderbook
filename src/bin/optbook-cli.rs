@@ -1,0 +1,548 @@
+//! `optbook-cli`: a terminal client for the optbook API.
+//!
+//! It turns a command line into one HTTP request, using the same types as
+//! the server for the JSON in both directions.
+
+use optbook::api::{AccountResponse, DepositRequest, ErrorBody, OpenAccountRequest, SpotResponse};
+use optbook::book::BookDepth;
+use optbook::exchange::{CancelReceipt, OrderReceipt, SeriesInfo, SeriesStatus};
+use optbook::types::{
+    AccountId, Cash, OptionKind, OptionSeries, OrderDraft, OrderId, OrderKind, Price, Quantity,
+    SeriesDraft, SeriesId, Side, Timestamp, Trade,
+};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use std::process::ExitCode;
+use std::str::FromStr;
+use thiserror::Error;
+
+const USAGE: &str = "\
+usage: optbook-cli <command>
+
+  spot                                         latest underlying price
+  series                                       every series and its status
+  list <call|put> <strike> <seconds>           list a series expiring in <seconds>
+  open <cash> [underlying]                     open an account
+  deposit <account> <cash> [underlying]        add funds to an account
+  account <account>                            balances, locked collateral, positions
+  book <series>                                the order book, once
+  buy <account> <series> <quantity> [price]    limit order, or market order without a price
+  sell <account> <series> <quantity> [price]
+  cancel <order>                               cancel a resting order
+  trades                                       every trade so far
+
+Prices and cash are in dollars (2150.50). The server address is read from
+OPTBOOK_URL and defaults to http://127.0.0.1:3000.";
+
+const DEFAULT_URL: &str = "http://127.0.0.1:3000";
+
+#[derive(Debug, Error)]
+enum CliError {
+    #[error("{0}")]
+    Usage(String),
+    #[error("cannot reach the server: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("refused by the server: {0}")]
+    Refused(String),
+}
+
+/// What the user asked for, once the arguments are understood.
+#[derive(Debug, Clone, PartialEq)]
+enum Command {
+    Spot,
+    Series,
+    Trades,
+    List {
+        kind: OptionKind,
+        strike: Price,
+        expires_in: u64,
+    },
+    Open {
+        cash: Cash,
+        underlying: Quantity,
+    },
+    Deposit {
+        account: AccountId,
+        cash: Cash,
+        underlying: Quantity,
+    },
+    Account(AccountId),
+    Book(SeriesId),
+    Order(OrderDraft),
+    Cancel(OrderId),
+}
+
+/// Parses one argument into any type that can be read from text.
+fn parse<T: FromStr>(text: &str, what: &str) -> Result<T, CliError> {
+    match text.parse() {
+        Ok(value) => Ok(value),
+        Err(_) => Err(CliError::Usage(format!("`{text}` is not a valid {what}"))),
+    }
+}
+
+/// A dollar amount such as `2150.50`.
+fn parse_price(text: &str) -> Result<Price, CliError> {
+    let dollars: f64 = parse(text, "amount")?;
+    match Price::from_dollars(dollars) {
+        Some(price) => Ok(price),
+        None => Err(CliError::Usage(format!("`{text}` is not a valid amount"))),
+    }
+}
+
+fn parse_cash(text: &str) -> Result<Cash, CliError> {
+    let cents = parse_price(text)?.cents();
+    match i64::try_from(cents) {
+        Ok(cents) => Ok(Cash::from_cents(cents)),
+        Err(_) => Err(CliError::Usage(format!("`{text}` is too large"))),
+    }
+}
+
+fn parse_quantity(text: &str) -> Result<Quantity, CliError> {
+    Ok(Quantity::new(parse(text, "quantity")?))
+}
+
+fn parse_order(side: Side, args: &[&str]) -> Result<Command, CliError> {
+    let (account, series, quantity, kind) = match args {
+        [account, series, quantity] => (account, series, quantity, OrderKind::Market),
+        [account, series, quantity, price] => {
+            let price = parse_price(price)?;
+            (account, series, quantity, OrderKind::Limit { price })
+        }
+        _ => {
+            return Err(CliError::Usage(
+                "expected: <account> <series> <quantity> [price]".into(),
+            ))
+        }
+    };
+    Ok(Command::Order(OrderDraft {
+        account: AccountId::new(parse(account, "account")?),
+        series: SeriesId::new(parse(series, "series")?),
+        side,
+        kind,
+        quantity: parse_quantity(quantity)?,
+    }))
+}
+
+/// Understands the arguments that follow the program name.
+fn parse_command(args: &[&str]) -> Result<Command, CliError> {
+    let series = |text: &str| Ok::<_, CliError>(SeriesId::new(parse(text, "series")?));
+    let account = |text: &str| Ok::<_, CliError>(AccountId::new(parse(text, "account")?));
+    match args {
+        ["spot"] => Ok(Command::Spot),
+        ["series"] => Ok(Command::Series),
+        ["trades"] => Ok(Command::Trades),
+        ["list", kind, strike, seconds] => Ok(Command::List {
+            kind: match *kind {
+                "call" => OptionKind::Call,
+                "put" => OptionKind::Put,
+                other => {
+                    return Err(CliError::Usage(format!(
+                        "`{other}` is neither `call` nor `put`"
+                    )))
+                }
+            },
+            strike: parse_price(strike)?,
+            expires_in: parse(seconds, "number of seconds")?,
+        }),
+        ["open", cash] => Ok(Command::Open {
+            cash: parse_cash(cash)?,
+            underlying: Quantity::ZERO,
+        }),
+        ["open", cash, underlying] => Ok(Command::Open {
+            cash: parse_cash(cash)?,
+            underlying: parse_quantity(underlying)?,
+        }),
+        ["deposit", id, cash] => Ok(Command::Deposit {
+            account: account(id)?,
+            cash: parse_cash(cash)?,
+            underlying: Quantity::ZERO,
+        }),
+        ["deposit", id, cash, underlying] => Ok(Command::Deposit {
+            account: account(id)?,
+            cash: parse_cash(cash)?,
+            underlying: parse_quantity(underlying)?,
+        }),
+        ["account", id] => Ok(Command::Account(account(id)?)),
+        ["book", id] => Ok(Command::Book(series(id)?)),
+        ["buy", rest @ ..] => parse_order(Side::Buy, rest),
+        ["sell", rest @ ..] => parse_order(Side::Sell, rest),
+        ["cancel", id] => Ok(Command::Cancel(OrderId::new(parse(id, "order")?))),
+        [] => Err(CliError::Usage("no command given".into())),
+        [other, ..] => Err(CliError::Usage(format!(
+            "unknown command or wrong arguments: `{other}`"
+        ))),
+    }
+}
+
+/// A thin wrapper over HTTP: every call returns the decoded JSON answer, or
+/// the server's error message.
+struct Client {
+    http: reqwest::Client,
+    base: String,
+}
+
+impl Client {
+    fn new(base: String) -> Self {
+        Self {
+            http: reqwest::Client::new(),
+            base,
+        }
+    }
+
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, CliError> {
+        let response = self.http.get(format!("{}{path}", self.base)).send().await?;
+        decode(response).await
+    }
+
+    async fn post<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, CliError> {
+        let request = self.http.post(format!("{}{path}", self.base)).json(body);
+        decode(request.send().await?).await
+    }
+
+    async fn delete<T: DeserializeOwned>(&self, path: &str) -> Result<T, CliError> {
+        let request = self.http.delete(format!("{}{path}", self.base));
+        decode(request.send().await?).await
+    }
+}
+
+/// A success carries the value; anything else carries `{"error": "..."}`.
+async fn decode<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, CliError> {
+    if response.status().is_success() {
+        return Ok(response.json().await?);
+    }
+    let status = response.status();
+    match response.json::<ErrorBody>().await {
+        Ok(body) => Err(CliError::Refused(body.error)),
+        Err(_) => Err(CliError::Refused(format!("HTTP {status}"))),
+    }
+}
+
+/// Cents as dollars, e.g. `-1250` becomes `-12.50`.
+fn money(cash: Cash) -> String {
+    let cents = cash.cents();
+    let sign = if cents < 0 { "-" } else { "" };
+    let cents = cents.unsigned_abs();
+    format!("{sign}{}.{:02}", cents / 100, cents % 100)
+}
+
+fn describe_series(info: &SeriesInfo, now: Timestamp) -> String {
+    let OptionSeries {
+        id,
+        kind,
+        strike,
+        expiry,
+    } = info.spec;
+    let kind = match kind {
+        OptionKind::Call => "call",
+        OptionKind::Put => "put",
+    };
+    let status = match info.status {
+        SeriesStatus::Active if now < expiry => {
+            format!("expires in {}s", expiry.secs() - now.secs())
+        }
+        SeriesStatus::Active => "expired, waiting for settlement".to_owned(),
+        SeriesStatus::Settled {
+            settlement_price,
+            exercised: true,
+        } => format!("exercised at {settlement_price}"),
+        SeriesStatus::Settled {
+            settlement_price, ..
+        } => format!("expired worthless at {settlement_price}"),
+    };
+    format!("series {id}: {kind}, strike {strike}, {status}")
+}
+
+/// The two sides of the book next to each other, best prices on the first
+/// row.
+fn render_book(depth: &BookDepth) -> String {
+    let mut out = String::from("        BIDS (buyers)    |    ASKS (sellers)\n");
+    out += "     qty         price   |          price       qty\n";
+    let rows = depth.bids.len().max(depth.asks.len());
+    for row in 0..rows {
+        let bid = match depth.bids.get(row) {
+            Some(level) => format!(
+                "{:>8}  {:>12}",
+                level.quantity.contracts(),
+                level.price.to_string()
+            ),
+            None => " ".repeat(22),
+        };
+        let ask = match depth.asks.get(row) {
+            Some(level) => format!(
+                "{:>12}  {:>8}",
+                level.price.to_string(),
+                level.quantity.contracts()
+            ),
+            None => String::new(),
+        };
+        out += &format!("{bid}   |   {ask}\n");
+    }
+    if rows == 0 {
+        out += "                (the book is empty)\n";
+    }
+    out
+}
+
+fn describe_trade(trade: &Trade) -> String {
+    format!(
+        "trade {}: series {}, {} @ {} (buyer {}, seller {})",
+        trade.id,
+        trade.series,
+        trade.quantity.contracts(),
+        trade.price,
+        trade.buyer,
+        trade.seller
+    )
+}
+
+fn print_account(account: &AccountResponse) {
+    println!("account {}", account.id);
+    println!(
+        "  cash        {:>14}   (locked {})",
+        money(account.cash),
+        money(account.locked_cash)
+    );
+    println!(
+        "  underlying  {:>14}   (locked {})",
+        account.underlying.contracts(),
+        account.locked_underlying.contracts()
+    );
+    for (series, position) in &account.positions {
+        println!("  series {series}: {:+} contracts", position.contracts());
+    }
+}
+
+fn print_receipt(receipt: &OrderReceipt) {
+    println!(
+        "order {}: filled {}, resting {}, unfilled {}",
+        receipt.order_id,
+        receipt.filled.contracts(),
+        receipt.resting.contracts(),
+        receipt.unfilled.contracts()
+    );
+    for trade in &receipt.trades {
+        println!("  {}", describe_trade(trade));
+    }
+}
+
+async fn run(client: &Client, command: Command) -> Result<(), CliError> {
+    match command {
+        Command::Spot => {
+            let response: SpotResponse = client.get("/spot").await?;
+            println!("{}", response.spot);
+        }
+        Command::Series => {
+            let all: Vec<SeriesInfo> = client.get("/series").await?;
+            let now = Timestamp::now();
+            for info in &all {
+                println!("{}", describe_series(info, now));
+            }
+        }
+        Command::Trades => {
+            let trades: Vec<Trade> = client.get("/trades").await?;
+            for trade in &trades {
+                println!("{}", describe_trade(trade));
+            }
+        }
+        Command::List {
+            kind,
+            strike,
+            expires_in,
+        } => {
+            let draft = SeriesDraft {
+                kind,
+                strike,
+                expiry: Timestamp::now().plus_secs(expires_in),
+            };
+            let series: OptionSeries = client.post("/series", &draft).await?;
+            println!("listed series {}", series.id);
+        }
+        Command::Open { cash, underlying } => {
+            let request = OpenAccountRequest {
+                initial_cash: cash,
+                initial_underlying: underlying,
+            };
+            let account: AccountResponse = client.post("/accounts", &request).await?;
+            print_account(&account);
+        }
+        Command::Deposit {
+            account,
+            cash,
+            underlying,
+        } => {
+            let request = DepositRequest { cash, underlying };
+            let path = format!("/accounts/{account}/deposit");
+            let account: AccountResponse = client.post(&path, &request).await?;
+            print_account(&account);
+        }
+        Command::Account(id) => {
+            let account: AccountResponse = client.get(&format!("/accounts/{id}")).await?;
+            print_account(&account);
+        }
+        Command::Book(series) => {
+            let depth: BookDepth = client.get(&format!("/series/{series}/book")).await?;
+            print!("{}", render_book(&depth));
+        }
+        Command::Order(draft) => {
+            let receipt: OrderReceipt = client.post("/orders", &draft).await?;
+            print_receipt(&receipt);
+        }
+        Command::Cancel(order) => {
+            let receipt: CancelReceipt = client.delete(&format!("/orders/{order}")).await?;
+            println!(
+                "order {} cancelled: {} contracts withdrawn from series {}",
+                receipt.order_id,
+                receipt.cancelled.contracts(),
+                receipt.series
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let base = match std::env::var("OPTBOOK_URL") {
+        Ok(url) => url,
+        Err(_) => DEFAULT_URL.to_owned(),
+    };
+
+    let outcome = match parse_command(&args) {
+        Ok(command) => run(&Client::new(base), command).await,
+        Err(error) => Err(error),
+    };
+    match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(CliError::Usage(message)) => {
+            eprintln!("error: {message}\n\n{USAGE}");
+            ExitCode::from(2)
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use optbook::book::Level;
+
+    #[test]
+    fn simple_commands_are_recognised() {
+        assert_eq!(parse_command(&["spot"]).unwrap(), Command::Spot);
+        assert_eq!(parse_command(&["series"]).unwrap(), Command::Series);
+        assert_eq!(
+            parse_command(&["book", "3"]).unwrap(),
+            Command::Book(SeriesId::new(3))
+        );
+        assert_eq!(
+            parse_command(&["cancel", "7"]).unwrap(),
+            Command::Cancel(OrderId::new(7))
+        );
+    }
+
+    #[test]
+    fn a_price_makes_a_limit_order_and_no_price_a_market_order() {
+        let limit = parse_command(&["buy", "2", "3", "5", "2150.50"]).unwrap();
+        assert_eq!(
+            limit,
+            Command::Order(OrderDraft {
+                account: AccountId::new(2),
+                series: SeriesId::new(3),
+                side: Side::Buy,
+                kind: OrderKind::Limit {
+                    price: Price::from_cents(215_050)
+                },
+                quantity: Quantity::new(5),
+            })
+        );
+        let Command::Order(market) = parse_command(&["sell", "2", "3", "5"]).unwrap() else {
+            panic!("expected an order");
+        };
+        assert_eq!(market.side, Side::Sell);
+        assert_eq!(market.kind, OrderKind::Market);
+    }
+
+    #[test]
+    fn accounts_are_opened_in_dollars() {
+        assert_eq!(
+            parse_command(&["open", "1000"]).unwrap(),
+            Command::Open {
+                cash: Cash::from_cents(100_000),
+                underlying: Quantity::ZERO,
+            }
+        );
+        assert_eq!(
+            parse_command(&["open", "1000.5", "4"]).unwrap(),
+            Command::Open {
+                cash: Cash::from_cents(100_050),
+                underlying: Quantity::new(4),
+            }
+        );
+    }
+
+    #[test]
+    fn series_are_listed_with_kind_strike_and_duration() {
+        assert_eq!(
+            parse_command(&["list", "put", "64000", "3600"]).unwrap(),
+            Command::List {
+                kind: OptionKind::Put,
+                strike: Price::from_cents(6_400_000),
+                expires_in: 3_600,
+            }
+        );
+    }
+
+    #[test]
+    fn mistakes_are_usage_errors() {
+        for args in [
+            &[][..],
+            &["fly"],
+            &["book"],
+            &["book", "three"],
+            &["buy", "2", "3"],
+            &["buy", "2", "3", "5", "-1"],
+            &["list", "future", "100", "60"],
+        ] {
+            assert!(
+                matches!(parse_command(args), Err(CliError::Usage(_))),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn money_is_printed_in_dollars() {
+        assert_eq!(money(Cash::from_cents(123_456)), "1234.56");
+        assert_eq!(money(Cash::from_cents(-1_250)), "-12.50");
+        assert_eq!(money(Cash::from_cents(5)), "0.05");
+    }
+
+    #[test]
+    fn book_shows_bids_and_asks_side_by_side() {
+        let level = |cents, contracts| Level {
+            price: Price::from_cents(cents),
+            quantity: Quantity::new(contracts),
+            orders: 1,
+        };
+        let depth = BookDepth {
+            bids: vec![level(9_500, 10), level(9_000, 4)],
+            asks: vec![level(10_500, 7)],
+        };
+        let rendered = render_book(&depth);
+        let rows: Vec<&str> = rendered.lines().collect();
+        // Two header rows, then one row per level of the deeper side.
+        assert_eq!(rows.len(), 4);
+        assert!(rows[2].contains("95.00") && rows[2].contains("105.00"));
+        assert!(rows[3].contains("90.00") && !rows[3].contains("105.00"));
+        assert!(render_book(&BookDepth::default()).contains("empty"));
+    }
+}
