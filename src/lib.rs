@@ -8,3 +8,5 @@
 #![forbid(unsafe_code)]
 // No `unwrap()` or `expect()` outside of tests: errors must be handled.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+pub mod types;
