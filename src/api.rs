@@ -3,9 +3,12 @@
 
 use crate::book::{BookDepth, BookError};
 use crate::engine::{EngineError, EngineHandle};
-use crate::exchange::{AccountView, CancelReceipt, ExchangeError, OrderReceipt, SeriesInfo};
+use crate::exchange::{
+    AccountView, CancelReceipt, ExchangeError, OrderReceipt, SeriesInfo, SeriesStatus,
+};
 use crate::feed::Spot;
 use crate::ledger::LedgerError;
+use crate::pricing::{self, Greeks, MarketParams, PricingError, SeriesQuote};
 use crate::types::{
     AccountId, Cash, OptionSeries, OrderDraft, OrderId, Position, Price, Quantity, SeriesDraft,
     SeriesId, Timestamp, Trade,
@@ -17,6 +20,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::thread;
 use thiserror::Error;
 
 /// Everything a handler needs. axum clones it for each request, which is
@@ -38,6 +42,8 @@ pub fn router(state: AppState) -> Router {
         .route("/accounts/{id}/deposit", post(deposit))
         .route("/series", get(list_series).post(create_series))
         .route("/series/{id}/book", get(book))
+        .route("/series/{id}/quote", get(quote))
+        .route("/chain", get(chain))
         .route("/orders", post(place_order))
         .route("/orders/{id}", delete(cancel_order))
         .route("/trades", get(trades))
@@ -52,6 +58,10 @@ pub enum ApiError {
     Engine(#[from] EngineError),
     #[error("the underlying price is not available yet")]
     SpotUnavailable,
+    #[error(transparent)]
+    Pricing(#[from] PricingError),
+    #[error("the pricing task failed")]
+    PricingTaskFailed,
 }
 
 impl From<ExchangeError> for ApiError {
@@ -67,6 +77,10 @@ impl ApiError {
             Self::Engine(EngineError::Stopped) | Self::SpotUnavailable => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
+            Self::Pricing(PricingError::WorkerPanicked) | Self::PricingTaskFailed => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+            Self::Pricing(_) => StatusCode::CONFLICT,
         }
     }
 }
@@ -110,6 +124,15 @@ type ApiResult<T> = Result<Json<T>, ApiError>;
 impl AppState {
     fn current_spot(&self) -> Result<Price, ApiError> {
         self.spot.get().ok_or(ApiError::SpotUnavailable)
+    }
+
+    fn market(&self, now: Timestamp) -> Result<MarketParams, ApiError> {
+        Ok(MarketParams {
+            spot: self.current_spot()?,
+            volatility: self.volatility,
+            rate: self.rate,
+            now,
+        })
     }
 }
 
@@ -238,6 +261,75 @@ async fn cancel_order(
 
 async fn trades(State(state): State<AppState>) -> ApiResult<Vec<Trade>> {
     Ok(Json(state.engine.trades().await?))
+}
+
+/// The model's view of one series next to what the book is showing.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct QuoteResponse {
+    pub series: SeriesId,
+    pub spot: Price,
+    /// Theoretical price in dollars.
+    pub theo: f64,
+    pub greeks: Greeks,
+    pub best_bid: Option<Price>,
+    pub best_ask: Option<Price>,
+    /// Volatility implied by the middle of the book, when both sides quote.
+    pub implied_volatility: Option<f64>,
+}
+
+async fn quote(
+    State(state): State<AppState>,
+    Path(id): Path<SeriesId>,
+) -> ApiResult<QuoteResponse> {
+    let market = state.market(Timestamp::now())?;
+    let (info, depth) = state.engine.series_book(id, 1).await?;
+    if info.status != SeriesStatus::Active {
+        return Err(ExchangeError::SeriesSettled(id).into());
+    }
+
+    let SeriesQuote { theo, greeks, .. } = pricing::quote_series(&info.spec, &market)?;
+    let best_bid = depth.bids.first().map(|level| level.price);
+    let best_ask = depth.asks.first().map(|level| level.price);
+    let implied_volatility = match (best_bid, best_ask) {
+        (Some(bid), Some(ask)) => {
+            let mid = (bid.to_dollars() + ask.to_dollars()) / 2.0;
+            let inputs = pricing::inputs_for(&info.spec, &market);
+            // A mid outside the model's range simply has no implied volatility.
+            pricing::implied_volatility(info.spec.kind, mid, &inputs).ok()
+        }
+        _ => None,
+    };
+    Ok(Json(QuoteResponse {
+        series: id,
+        spot: market.spot,
+        theo,
+        greeks,
+        best_bid,
+        best_ask,
+        implied_volatility,
+    }))
+}
+
+/// Theoretical prices and greeks for every tradable series.
+///
+/// Pricing is CPU-bound, so it must not run on the async runtime where it
+/// would stall other requests. `spawn_blocking` moves it to a thread meant
+/// for blocking work, and `price_chain` fans out to more threads when the
+/// chain is big enough.
+async fn chain(State(state): State<AppState>) -> ApiResult<Vec<SeriesQuote>> {
+    let now = Timestamp::now();
+    let market = state.market(now)?;
+    let series = state.engine.tradable_series(now).await?;
+    let threads = match thread::available_parallelism() {
+        Ok(count) => count.get(),
+        Err(_) => 1,
+    };
+    let pricing =
+        tokio::task::spawn_blocking(move || pricing::price_chain(&series, &market, threads));
+    let Ok(quotes) = pricing.await else {
+        return Err(ApiError::PricingTaskFailed);
+    };
+    Ok(Json(quotes?))
 }
 
 #[cfg(test)]
