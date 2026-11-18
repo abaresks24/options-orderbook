@@ -1,7 +1,8 @@
 //! `optbook-cli`: a terminal client for the optbook API.
 //!
 //! It turns a command line into one HTTP request, using the same types as
-//! the server for the JSON in both directions.
+//! the server for the JSON in both directions. `watch` keeps the order book
+//! of a series on screen and refreshes it every second.
 
 use optbook::api::{AccountResponse, DepositRequest, ErrorBody, OpenAccountRequest, SpotResponse};
 use optbook::book::BookDepth;
@@ -12,8 +13,10 @@ use optbook::types::{
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use std::io::Write;
 use std::process::ExitCode;
 use std::str::FromStr;
+use std::time::Duration;
 use thiserror::Error;
 
 const USAGE: &str = "\
@@ -26,6 +29,7 @@ usage: optbook-cli <command>
   deposit <account> <cash> [underlying]        add funds to an account
   account <account>                            balances, locked collateral, positions
   book <series>                                the order book, once
+  watch <series>                               the order book, live (Ctrl-C to stop)
   buy <account> <series> <quantity> [price]    limit order, or market order without a price
   sell <account> <series> <quantity> [price]
   cancel <order>                               cancel a resting order
@@ -68,6 +72,7 @@ enum Command {
     },
     Account(AccountId),
     Book(SeriesId),
+    Watch(SeriesId),
     Order(OrderDraft),
     Cancel(OrderId),
 }
@@ -164,6 +169,7 @@ fn parse_command(args: &[&str]) -> Result<Command, CliError> {
         }),
         ["account", id] => Ok(Command::Account(account(id)?)),
         ["book", id] => Ok(Command::Book(series(id)?)),
+        ["watch", id] => Ok(Command::Watch(series(id)?)),
         ["buy", rest @ ..] => parse_order(Side::Buy, rest),
         ["sell", rest @ ..] => parse_order(Side::Sell, rest),
         ["cancel", id] => Ok(Command::Cancel(OrderId::new(parse(id, "order")?))),
@@ -329,6 +335,45 @@ fn print_receipt(receipt: &OrderReceipt) {
     }
 }
 
+/// One frame of the live view: series, spot, book and the latest trades.
+async fn live_screen(client: &Client, series: SeriesId) -> Result<String, CliError> {
+    let all: Vec<SeriesInfo> = client.get("/series").await?;
+    let Some(info) = all.iter().find(|info| info.spec.id == series) else {
+        return Err(CliError::Refused(format!("series {series} does not exist")));
+    };
+    let depth: BookDepth = client.get(&format!("/series/{series}/book")).await?;
+    let trades: Vec<Trade> = client.get("/trades").await?;
+    // No price yet is not a reason to stop watching.
+    let spot = match client.get::<SpotResponse>("/spot").await {
+        Ok(response) => response.spot.to_string(),
+        Err(_) => "not available yet".to_owned(),
+    };
+
+    let mut screen = format!(
+        "{}\nunderlying: {spot}\n\n{}\nlatest trades:\n",
+        describe_series(info, Timestamp::now()),
+        render_book(&depth)
+    );
+    let ours = trades.iter().filter(|trade| trade.series == series);
+    for trade in ours.rev().take(5) {
+        screen += &format!("  {}\n", describe_trade(trade));
+    }
+    Ok(screen)
+}
+
+/// Redraws the live view every second, until the user presses Ctrl-C.
+async fn watch(client: &Client, series: SeriesId) -> Result<(), CliError> {
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        ticker.tick().await;
+        let screen = live_screen(client, series).await?;
+        // "\x1b[2J" clears the terminal, "\x1b[H" moves the cursor home.
+        print!("\x1b[2J\x1b[H{screen}");
+        // Without a newline at the end, the text must be flushed by hand.
+        let _ = std::io::stdout().flush();
+    }
+}
+
 async fn run(client: &Client, command: Command) -> Result<(), CliError> {
     match command {
         Command::Spot => {
@@ -387,6 +432,7 @@ async fn run(client: &Client, command: Command) -> Result<(), CliError> {
             let depth: BookDepth = client.get(&format!("/series/{series}/book")).await?;
             print!("{}", render_book(&depth));
         }
+        Command::Watch(series) => watch(client, series).await?,
         Command::Order(draft) => {
             let receipt: OrderReceipt = client.post("/orders", &draft).await?;
             print_receipt(&receipt);

@@ -4,7 +4,10 @@
 #   cargo run --release          # terminal 1
 #   ./scripts/demo.sh            # terminal 2
 #
-# Needs curl and jq. All amounts in the API are in cents.
+# Needs curl and jq. All amounts in the API are in cents. For a live view of
+# the book while this runs, open a third terminal:
+#
+#   cargo run --release --bin optbook-cli -- watch 1
 set -euo pipefail
 
 API="${OPTBOOK_URL:-http://127.0.0.1:3000}"
