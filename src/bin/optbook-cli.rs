@@ -30,6 +30,7 @@ usage: optbook-cli <command>
   account <account>                            balances, locked collateral, positions
   book <series>                                the order book, once
   watch <series>                               the order book, live (Ctrl-C to stop)
+  order [account]                              place an order step by step, guided by questions
   buy <account> <series> <quantity> [price]    limit order, or market order without a price
   sell <account> <series> <quantity> [price]
   cancel <order>                               cancel a resting order
@@ -74,6 +75,7 @@ enum Command {
     Book(SeriesId),
     Watch(SeriesId),
     Order(OrderDraft),
+    GuidedOrder(Option<AccountId>),
     Cancel(OrderId),
 }
 
@@ -170,6 +172,8 @@ fn parse_command(args: &[&str]) -> Result<Command, CliError> {
         ["account", id] => Ok(Command::Account(account(id)?)),
         ["book", id] => Ok(Command::Book(series(id)?)),
         ["watch", id] => Ok(Command::Watch(series(id)?)),
+        ["order"] => Ok(Command::GuidedOrder(None)),
+        ["order", id] => Ok(Command::GuidedOrder(Some(account(id)?))),
         ["buy", rest @ ..] => parse_order(Side::Buy, rest),
         ["sell", rest @ ..] => parse_order(Side::Sell, rest),
         ["cancel", id] => Ok(Command::Cancel(OrderId::new(parse(id, "order")?))),
@@ -374,6 +378,124 @@ async fn watch(client: &Client, series: SeriesId) -> Result<(), CliError> {
     }
 }
 
+/// Asks a question on the terminal, again and again until `understand`
+/// accepts the answer.
+fn ask<T>(question: &str, understand: impl Fn(&str) -> Result<T, CliError>) -> Result<T, CliError> {
+    loop {
+        print!("{question} ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        match std::io::stdin().read_line(&mut line) {
+            // Zero bytes read means the input was closed (Ctrl-D).
+            Ok(0) | Err(_) => return Err(CliError::Usage("the input was closed".into())),
+            Ok(_) => {}
+        }
+        match understand(line.trim()) {
+            Ok(answer) => return Ok(answer),
+            Err(error) => println!("  {error}"),
+        }
+    }
+}
+
+fn parse_side(text: &str) -> Result<Side, CliError> {
+    match text.to_lowercase().as_str() {
+        "b" | "buy" => Ok(Side::Buy),
+        "s" | "sell" => Ok(Side::Sell),
+        _ => Err(CliError::Usage("answer `b` to buy or `s` to sell".into())),
+    }
+}
+
+/// `true` for a limit order, `false` for a market order.
+fn parse_is_limit(text: &str) -> Result<bool, CliError> {
+    match text.to_lowercase().as_str() {
+        "l" | "limit" => Ok(true),
+        "m" | "market" => Ok(false),
+        _ => Err(CliError::Usage(
+            "answer `l` for a limit order or `m` for a market order".into(),
+        )),
+    }
+}
+
+fn parse_yes_no(text: &str) -> Result<bool, CliError> {
+    match text.to_lowercase().as_str() {
+        "y" | "yes" => Ok(true),
+        "n" | "no" => Ok(false),
+        _ => Err(CliError::Usage("answer `y` or `n`".into())),
+    }
+}
+
+/// An order in plain words, to be confirmed before it is sent.
+fn describe_draft(draft: &OrderDraft) -> String {
+    let verb = match draft.side {
+        Side::Buy => "buys",
+        Side::Sell => "sells",
+    };
+    let pricing = match draft.kind {
+        OrderKind::Limit { price } => format!("with a limit of {price}"),
+        OrderKind::Market => "at the market".to_owned(),
+    };
+    format!(
+        "account {} {verb} {} contracts of series {} {pricing}",
+        draft.account,
+        draft.quantity.contracts(),
+        draft.series
+    )
+}
+
+/// Builds an order by asking one question at a time, then sends it.
+async fn guided_order(client: &Client, account: Option<AccountId>) -> Result<(), CliError> {
+    let account = match account {
+        Some(account) => account,
+        None => AccountId::new(ask("Account id?", |text| parse(text, "account"))?),
+    };
+
+    let now = Timestamp::now();
+    let all: Vec<SeriesInfo> = client.get("/series").await?;
+    let is_open =
+        |info: &&SeriesInfo| info.status == SeriesStatus::Active && now < info.spec.expiry;
+    let open: Vec<&SeriesInfo> = all.iter().filter(is_open).collect();
+    if open.is_empty() {
+        return Err(CliError::Refused("no series is open for trading".into()));
+    }
+    println!("Series open for trading:");
+    for info in &open {
+        println!("  {}", describe_series(info, now));
+    }
+
+    let series = ask("Series id?", |text| {
+        let id = SeriesId::new(parse(text, "series")?);
+        if open.iter().any(|info| info.spec.id == id) {
+            Ok(id)
+        } else {
+            Err(CliError::Usage(format!("series {id} is not in the list")))
+        }
+    })?;
+    let side = ask("Buy or sell? [b/s]", parse_side)?;
+    let kind = if ask("Limit or market order? [l/m]", parse_is_limit)? {
+        let price = ask("Limit price, in dollars?", parse_price)?;
+        OrderKind::Limit { price }
+    } else {
+        OrderKind::Market
+    };
+    let quantity = ask("How many contracts?", parse_quantity)?;
+
+    let draft = OrderDraft {
+        account,
+        series,
+        side,
+        kind,
+        quantity,
+    };
+    println!("\n{}", describe_draft(&draft));
+    if !ask("Send this order? [y/n]", parse_yes_no)? {
+        println!("order not sent");
+        return Ok(());
+    }
+    let receipt: OrderReceipt = client.post("/orders", &draft).await?;
+    print_receipt(&receipt);
+    Ok(())
+}
+
 async fn run(client: &Client, command: Command) -> Result<(), CliError> {
     match command {
         Command::Spot => {
@@ -437,6 +559,7 @@ async fn run(client: &Client, command: Command) -> Result<(), CliError> {
             let receipt: OrderReceipt = client.post("/orders", &draft).await?;
             print_receipt(&receipt);
         }
+        Command::GuidedOrder(account) => guided_order(client, account).await?,
         Command::Cancel(order) => {
             let receipt: CancelReceipt = client.delete(&format!("/orders/{order}")).await?;
             println!(
@@ -563,6 +686,54 @@ mod tests {
                 "{args:?}"
             );
         }
+    }
+
+    #[test]
+    fn guided_order_takes_an_optional_account() {
+        assert_eq!(
+            parse_command(&["order"]).unwrap(),
+            Command::GuidedOrder(None)
+        );
+        assert_eq!(
+            parse_command(&["order", "2"]).unwrap(),
+            Command::GuidedOrder(Some(AccountId::new(2)))
+        );
+    }
+
+    #[test]
+    fn answers_to_the_questions_are_understood() {
+        assert_eq!(parse_side("b").unwrap(), Side::Buy);
+        assert_eq!(parse_side("SELL").unwrap(), Side::Sell);
+        assert!(parse_side("maybe").is_err());
+        assert!(parse_is_limit("l").unwrap());
+        assert!(!parse_is_limit("market").unwrap());
+        assert!(parse_is_limit("").is_err());
+        assert!(parse_yes_no("y").unwrap());
+        assert!(!parse_yes_no("No").unwrap());
+        assert!(parse_yes_no("?").is_err());
+    }
+
+    #[test]
+    fn an_order_is_described_in_plain_words() {
+        let mut draft = OrderDraft {
+            account: AccountId::new(2),
+            series: SeriesId::new(3),
+            side: Side::Buy,
+            kind: OrderKind::Limit {
+                price: Price::from_cents(215_050),
+            },
+            quantity: Quantity::new(5),
+        };
+        assert_eq!(
+            describe_draft(&draft),
+            "account 2 buys 5 contracts of series 3 with a limit of 2150.50"
+        );
+        draft.side = Side::Sell;
+        draft.kind = OrderKind::Market;
+        assert_eq!(
+            describe_draft(&draft),
+            "account 2 sells 5 contracts of series 3 at the market"
+        );
     }
 
     #[test]
