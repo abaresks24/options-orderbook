@@ -4,6 +4,7 @@
 //! is exactly what async is for.
 
 use crate::types::Price;
+use serde::Deserialize;
 use std::future::Future;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -13,6 +14,10 @@ use tracing::{debug, warn};
 
 #[derive(Debug, Error)]
 pub enum FeedError {
+    #[error("price request failed: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("price source returned an unusable price: {0}")]
+    InvalidPrice(f64),
     #[error("price source did not answer in time")]
     Timeout,
 }
@@ -89,6 +94,51 @@ pub async fn refresh<S: PriceSource>(source: &mut S, spot: &Spot) -> Result<Pric
     Ok(price)
 }
 
+const COINGECKO_URL: &str =
+    "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd";
+
+/// Body of CoinGecko's simple price endpoint: `{"bitcoin":{"usd":91234.5}}`.
+#[derive(Debug, Deserialize)]
+struct CoinGeckoResponse {
+    bitcoin: UsdQuote,
+}
+
+#[derive(Debug, Deserialize)]
+struct UsdQuote {
+    usd: f64,
+}
+
+/// BTC/USD from CoinGecko's free public API (no key needed).
+#[derive(Debug, Default)]
+pub struct CoinGecko {
+    client: reqwest::Client,
+}
+
+impl CoinGecko {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl PriceSource for CoinGecko {
+    async fn fetch(&mut self) -> Result<Price, FeedError> {
+        let request = self
+            .client
+            .get(COINGECKO_URL)
+            .header("user-agent", "optbook");
+        let response = request.send().await?.error_for_status()?;
+        let body: CoinGeckoResponse = response.json().await?;
+        parse_price(body.bitcoin.usd)
+    }
+}
+
+fn parse_price(dollars: f64) -> Result<Price, FeedError> {
+    match Price::from_dollars(dollars) {
+        Some(price) if !price.is_zero() => Ok(price),
+        _ => Err(FeedError::InvalidPrice(dollars)),
+    }
+}
+
 /// An offline price that moves by a small pseudo-random step on every fetch.
 /// Deterministic for a given seed, which makes it usable in tests and demos.
 #[derive(Debug)]
@@ -157,6 +207,26 @@ mod tests {
             .join()
             .unwrap();
         assert_eq!(spot.get(), Some(Price::from_cents(7)));
+    }
+
+    #[test]
+    fn coingecko_body_deserializes() {
+        let body = r#"{"bitcoin":{"usd":91234.56}}"#;
+        let parsed: CoinGeckoResponse = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            parse_price(parsed.bitcoin.usd).unwrap(),
+            Price::from_cents(9_123_456)
+        );
+    }
+
+    #[test]
+    fn unusable_prices_are_rejected() {
+        for dollars in [0.0, -5.0, f64::NAN] {
+            assert!(matches!(
+                parse_price(dollars),
+                Err(FeedError::InvalidPrice(_))
+            ));
+        }
     }
 
     #[tokio::test]
