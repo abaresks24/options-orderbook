@@ -242,9 +242,9 @@ pub fn price_chain_sequential(
         .collect()
 }
 
-/// Below this many series, starting threads costs more than it saves.
-/// A first guess, to be confirmed by a benchmark.
-pub const PARALLEL_THRESHOLD: usize = 2_000;
+/// Below this many series, starting threads costs more than it saves. The
+/// value comes from the `pricing` benchmark.
+pub const PARALLEL_THRESHOLD: usize = 4_000;
 
 /// Prices a chain, splitting it across `threads` OS threads when it is large
 /// enough to be worth it. Results keep the order of `chain`.
