@@ -267,11 +267,18 @@ fn describe_series(info: &SeriesInfo, now: Timestamp) -> String {
 }
 
 /// The two sides of the book next to each other, best prices on the first
-/// row.
+/// row. When both sides are quoted, the mark (the mid-price of the best
+/// bid and the best ask, rounded to the nearest cent) sits between them.
 fn render_book(depth: &BookDepth) -> String {
     let mut out = String::from("        BIDS (buyers)    |    ASKS (sellers)\n");
     out += "     qty         price   |          price       qty\n";
     let rows = depth.bids.len().max(depth.asks.len());
+    let mut mark = String::from("    |    ");
+    if let (Some(bid), Some(ask)) = (depth.bids.first(), depth.asks.first()) {
+        let cents = (bid.price.cents() + ask.price.cents()).div_ceil(2);
+        let mid = Price::from_cents(cents).to_string();
+        mark = format!("{mid:^9}");
+    }
     for row in 0..rows {
         let bid = match depth.bids.get(row) {
             Some(level) => format!(
@@ -289,7 +296,8 @@ fn render_book(depth: &BookDepth) -> String {
             ),
             None => String::new(),
         };
-        out += &format!("{bid}   |   {ask}\n");
+        let separator = if row == 0 { mark.as_str() } else { "    |    " };
+        out += &format!("{bid}{separator}{ask}\n");
     }
     if rows == 0 {
         out += "                (the book is empty)\n";
@@ -761,5 +769,30 @@ mod tests {
         assert!(rows[2].contains("95.00") && rows[2].contains("105.00"));
         assert!(rows[3].contains("90.00") && !rows[3].contains("105.00"));
         assert!(render_book(&BookDepth::default()).contains("empty"));
+    }
+
+    #[test]
+    fn book_shows_the_mark_between_best_bid_and_ask() {
+        let level = |cents, contracts| Level {
+            price: Price::from_cents(cents),
+            quantity: Quantity::new(contracts),
+            orders: 1,
+        };
+        // 9.50 and 10.50 average to a 10.00 mark, centered on the first row.
+        let two_sided = BookDepth {
+            bids: vec![level(950, 10)],
+            asks: vec![level(1_050, 7)],
+        };
+        let rendered = render_book(&two_sided);
+        let rows: Vec<&str> = rendered.lines().collect();
+        assert!(rows[2].contains("  10.00  "));
+        // A one-sided book cannot have a mark: the separator stays.
+        let one_sided = BookDepth {
+            bids: vec![level(950, 10)],
+            asks: vec![],
+        };
+        let rendered = render_book(&one_sided);
+        let rows: Vec<&str> = rendered.lines().collect();
+        assert!(rows[2].contains("|") && !rows[2].contains("10.00"));
     }
 }
