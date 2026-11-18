@@ -4,7 +4,7 @@
 //! keeps price levels sorted, so the best price is the first (asks) or last
 //! (bids) entry; the queue keeps orders at the same price in arrival order.
 
-use crate::types::{AccountId, OrderId, OrderKind, Price, Quantity, Side};
+use crate::types::{AccountId, Cash, OrderId, OrderKind, Price, Quantity, Side};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::{Index, IndexMut};
@@ -73,6 +73,28 @@ pub struct Level {
 pub struct BookDepth {
     pub bids: Vec<Level>,
     pub asks: Vec<Level>,
+}
+
+/// What one account has resting in a book.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Exposure {
+    /// Contracts the account is bidding for.
+    pub buy_quantity: Quantity,
+    /// What those bids cost if they all fill at their limit price.
+    pub buy_premium: Cash,
+    /// Contracts the account is offering.
+    pub sell_quantity: Quantity,
+}
+
+impl Exposure {
+    /// Both exposures together. `None` if the premium overflows.
+    pub fn checked_add(self, other: Self) -> Option<Self> {
+        Some(Self {
+            buy_quantity: self.buy_quantity + other.buy_quantity,
+            buy_premium: self.buy_premium.checked_add(other.buy_premium)?,
+            sell_quantity: self.sell_quantity + other.sell_quantity,
+        })
+    }
 }
 
 /// The price levels of one side, sorted by price.
@@ -244,6 +266,44 @@ impl OrderBook {
             .filter(|order| order.account == account)
             .map(|order| order.id)
             .collect()
+    }
+
+    /// Everything `account` has resting in this book. `None` if the total
+    /// premium of its bids does not fit in a [`Cash`].
+    pub fn exposure_of(&self, account: AccountId) -> Option<Exposure> {
+        let mut exposure = Exposure::default();
+        for (price, queue) in &self.sides.bids {
+            for order in queue.iter().filter(|order| order.account == account) {
+                let premium = Cash::notional(*price, order.remaining)?;
+                exposure.buy_premium = exposure.buy_premium.checked_add(premium)?;
+                exposure.buy_quantity = exposure.buy_quantity + order.remaining;
+            }
+        }
+        for order in self.sides.asks.values().flatten() {
+            if order.account == account {
+                exposure.sell_quantity = exposure.sell_quantity + order.remaining;
+            }
+        }
+        Some(exposure)
+    }
+
+    /// What buying `quantity` at the market would cost right now. The asks
+    /// are taken from the cheapest, exactly as `submit` would. Liquidity that
+    /// is not there costs nothing: a market order drops what it cannot fill.
+    pub fn market_buy_cost(&self, quantity: Quantity) -> Option<Cash> {
+        let mut remaining = quantity;
+        let mut cost = Cash::ZERO;
+        for (price, queue) in &self.sides.asks {
+            for order in queue {
+                if remaining.is_zero() {
+                    return Some(cost);
+                }
+                let taken = remaining.min(order.remaining);
+                cost = cost.checked_add(Cash::notional(*price, taken)?)?;
+                remaining = remaining - taken;
+            }
+        }
+        Some(cost)
     }
 
     pub fn best_bid(&self) -> Option<Price> {
@@ -524,5 +584,35 @@ mod tests {
         place(&mut book, 2, BOB, Side::Sell, limit(110), 1);
         assert_eq!(book.cancel_all().len(), 2);
         assert!(book.is_empty());
+    }
+
+    #[test]
+    fn exposure_adds_up_the_resting_orders_of_one_account() {
+        let mut book = OrderBook::new();
+        place(&mut book, 1, ALICE, Side::Buy, limit(90), 2);
+        place(&mut book, 2, ALICE, Side::Buy, limit(95), 3);
+        place(&mut book, 3, ALICE, Side::Sell, limit(110), 4);
+        place(&mut book, 4, BOB, Side::Buy, limit(80), 100);
+        let exposure = book.exposure_of(ALICE).unwrap();
+        assert_eq!(exposure.buy_quantity, qty(5));
+        // 2 * 90 + 3 * 95
+        assert_eq!(exposure.buy_premium, Cash::from_cents(465));
+        assert_eq!(exposure.sell_quantity, qty(4));
+        assert_eq!(
+            book.exposure_of(AccountId::new(99)),
+            Some(Exposure::default())
+        );
+    }
+
+    #[test]
+    fn market_buy_cost_walks_the_asks_from_the_cheapest() {
+        let mut book = OrderBook::new();
+        place(&mut book, 1, ALICE, Side::Sell, limit(110), 5);
+        place(&mut book, 2, ALICE, Side::Sell, limit(100), 2);
+        // 2 at 100, then 1 at 110.
+        assert_eq!(book.market_buy_cost(qty(3)), Some(Cash::from_cents(310)));
+        // Only 7 contracts are on offer: the rest of the order costs nothing.
+        assert_eq!(book.market_buy_cost(qty(50)), Some(Cash::from_cents(750)));
+        assert_eq!(OrderBook::new().market_buy_cost(qty(3)), Some(Cash::ZERO));
     }
 }
