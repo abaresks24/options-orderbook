@@ -6,8 +6,8 @@
 use crate::book::{BookDepth, BookError, OrderBook};
 use crate::ledger::{Account, Ledger, LedgerError};
 use crate::types::{
-    AccountId, Cash, OptionSeries, OrderId, Price, Quantity, SeriesDraft, SeriesId, Timestamp,
-    Trade, MAX_PRICE_CENTS,
+    AccountId, Cash, OptionSeries, OrderDraft, OrderId, OrderKind, Price, Quantity, SeriesDraft,
+    SeriesId, Side, Timestamp, Trade, TradeId, MAX_ORDER_QUANTITY, MAX_PRICE_CENTS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -78,6 +78,25 @@ pub struct SeriesInfo {
     #[serde(flatten)]
     pub spec: OptionSeries,
     pub status: SeriesStatus,
+}
+
+/// What the exchange did with a new order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderReceipt {
+    pub order_id: OrderId,
+    pub trades: Vec<Trade>,
+    pub filled: Quantity,
+    /// Quantity now resting in the book.
+    pub resting: Quantity,
+    /// Quantity of a market order dropped for lack of liquidity.
+    pub unfilled: Quantity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelReceipt {
+    pub order_id: OrderId,
+    pub series: SeriesId,
+    pub cancelled: Quantity,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +199,118 @@ impl Exchange {
         };
         Ok((state.info(), state.book.depth(max_levels)))
     }
+
+    pub fn trades(&self) -> &[Trade] {
+        &self.trades
+    }
+
+    /// Matches an order and books every resulting trade in the ledger.
+    pub fn place_order(
+        &mut self,
+        draft: OrderDraft,
+        now: Timestamp,
+    ) -> Result<OrderReceipt, ExchangeError> {
+        // Bounding price and quantity here guarantees that the premium of any
+        // trade fits in the ledger's integers.
+        if draft.quantity.contracts() > MAX_ORDER_QUANTITY {
+            return Err(ExchangeError::InvalidOrder("quantity is too large"));
+        }
+        if let OrderKind::Limit { price } = draft.kind {
+            if price.cents() > MAX_PRICE_CENTS {
+                return Err(ExchangeError::InvalidOrder("price is too large"));
+            }
+        }
+        self.ledger.account(draft.account)?;
+        let Some(state) = self.series.get(&draft.series) else {
+            return Err(ExchangeError::UnknownSeries(draft.series));
+        };
+        if state.status != SeriesStatus::Active {
+            return Err(ExchangeError::SeriesSettled(draft.series));
+        }
+        if now >= state.spec.expiry {
+            return Err(ExchangeError::SeriesExpired(draft.series));
+        }
+
+        let Some(state) = self.series.get_mut(&draft.series) else {
+            return Err(ExchangeError::UnknownSeries(draft.series));
+        };
+        // The id is only consumed once the book has accepted the order.
+        let order_id = OrderId::new(self.next_order + 1);
+        let result = state.book.submit(
+            order_id,
+            draft.account,
+            draft.side,
+            draft.kind,
+            draft.quantity,
+        )?;
+        self.next_order += 1;
+
+        let mut trades = Vec::with_capacity(result.fills.len());
+        for fill in &result.fills {
+            let (buyer, seller) = match draft.side {
+                Side::Buy => (draft.account, fill.maker_account),
+                Side::Sell => (fill.maker_account, draft.account),
+            };
+            self.ledger
+                .apply_trade(buyer, seller, draft.series, fill.price, fill.quantity)?;
+            if fill.maker_remaining.is_zero() {
+                self.open_orders.remove(&fill.maker_order);
+            }
+            trades.push(Trade {
+                id: TradeId::new(next_id(&mut self.next_trade)),
+                series: draft.series,
+                price: fill.price,
+                quantity: fill.quantity,
+                buyer,
+                seller,
+                maker_order: fill.maker_order,
+                taker_order: order_id,
+                timestamp: now,
+            });
+        }
+        if !result.rested.is_zero() {
+            self.open_orders.insert(order_id, draft.series);
+        }
+        self.trades.extend_from_slice(&trades);
+
+        Ok(OrderReceipt {
+            order_id,
+            filled: result.filled(),
+            resting: result.rested,
+            unfilled: result.unfilled,
+            trades,
+        })
+    }
+
+    pub fn cancel_order(&mut self, order_id: OrderId) -> Result<CancelReceipt, ExchangeError> {
+        let Some(&series) = self.open_orders.get(&order_id) else {
+            return Err(ExchangeError::UnknownOrder(order_id));
+        };
+        let Some(state) = self.series.get_mut(&series) else {
+            return Err(ExchangeError::UnknownSeries(series));
+        };
+        let order = state.book.cancel(order_id)?;
+        self.open_orders.remove(&order_id);
+        Ok(CancelReceipt {
+            order_id,
+            series,
+            cancelled: order.remaining,
+        })
+    }
+
+    /// Cancels every open order of `account` and returns how many there were.
+    pub fn cancel_orders_of(&mut self, account: AccountId) -> usize {
+        let mut cancelled = 0;
+        for state in self.series.values_mut() {
+            for order in state.book.orders_of(account) {
+                if state.book.cancel(order).is_ok() {
+                    self.open_orders.remove(&order);
+                    cancelled += 1;
+                }
+            }
+        }
+        cancelled
+    }
 }
 
 /// Hands out 1, 2, 3, ... from a counter.
@@ -191,7 +322,7 @@ fn next_id(counter: &mut u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::OptionKind;
+    use crate::types::{OptionKind, Position};
 
     const NOW: Timestamp = Timestamp::from_secs(1_000);
     const EXPIRY: Timestamp = Timestamp::from_secs(2_000);
@@ -236,6 +367,18 @@ mod tests {
             alice,
             bob,
             call,
+        }
+    }
+
+    fn order(account: AccountId, series: SeriesId, side: Side, cents: u64, qty: u64) -> OrderDraft {
+        OrderDraft {
+            account,
+            series,
+            side,
+            kind: OrderKind::Limit {
+                price: Price::from_cents(cents),
+            },
+            quantity: Quantity::new(qty),
         }
     }
 
@@ -308,5 +451,159 @@ mod tests {
         assert_eq!(listed[0].status, SeriesStatus::Active);
         assert_eq!(s.exchange.tradable_series(NOW).len(), 1);
         assert!(s.exchange.tradable_series(EXPIRY).is_empty());
+    }
+
+    #[test]
+    fn matching_orders_trade_and_update_the_ledger() {
+        let mut s = setup();
+        let resting = s
+            .exchange
+            .place_order(order(s.alice, s.call, Side::Sell, 500, 10), NOW)
+            .unwrap();
+        assert_eq!(resting.resting, Quantity::new(10));
+
+        let receipt = s
+            .exchange
+            .place_order(order(s.bob, s.call, Side::Buy, 500, 4), NOW)
+            .unwrap();
+        assert_eq!(receipt.filled, Quantity::new(4));
+        assert_eq!(receipt.trades.len(), 1);
+        assert_eq!(receipt.trades[0].buyer, s.bob);
+        assert_eq!(receipt.trades[0].seller, s.alice);
+        assert_eq!(s.exchange.trades().len(), 1);
+
+        // Only the premium moves when the trade happens: 4 * 5.00.
+        let bob = s.exchange.account(s.bob).unwrap();
+        assert_eq!(bob.cash, Cash::from_cents(START_CASH - 2_000));
+        assert_eq!(bob.positions.get(&s.call), Some(&Position::new(4)));
+        let alice = s.exchange.account(s.alice).unwrap();
+        assert_eq!(alice.cash, Cash::from_cents(START_CASH + 2_000));
+        assert_eq!(alice.positions.get(&s.call), Some(&Position::new(-4)));
+
+        let (_, depth) = s.exchange.series_book(s.call, 5).unwrap();
+        assert_eq!(depth.asks[0].quantity, Quantity::new(6));
+    }
+
+    #[test]
+    fn order_ids_increase_and_rejected_orders_do_not_consume_one() {
+        let mut s = setup();
+        let first = s
+            .exchange
+            .place_order(order(s.alice, s.call, Side::Buy, 100, 1), NOW)
+            .unwrap();
+        let rejected = s
+            .exchange
+            .place_order(order(s.alice, s.call, Side::Buy, 100, 0), NOW);
+        assert_eq!(rejected, Err(ExchangeError::Book(BookError::ZeroQuantity)));
+        let second = s
+            .exchange
+            .place_order(order(s.alice, s.call, Side::Buy, 100, 1), NOW)
+            .unwrap();
+        assert_eq!(second.order_id.raw(), first.order_id.raw() + 1);
+    }
+
+    #[test]
+    fn orders_need_a_known_account_and_series() {
+        let mut s = setup();
+        let ghost = AccountId::new(99);
+        assert_eq!(
+            s.exchange
+                .place_order(order(ghost, s.call, Side::Buy, 100, 1), NOW),
+            Err(ExchangeError::Ledger(LedgerError::UnknownAccount(ghost)))
+        );
+        let missing = SeriesId::new(99);
+        assert_eq!(
+            s.exchange
+                .place_order(order(s.alice, missing, Side::Buy, 100, 1), NOW),
+            Err(ExchangeError::UnknownSeries(missing))
+        );
+    }
+
+    #[test]
+    fn oversized_orders_are_rejected() {
+        let mut s = setup();
+        let too_many = order(s.alice, s.call, Side::Buy, 100, MAX_ORDER_QUANTITY + 1);
+        assert!(matches!(
+            s.exchange.place_order(too_many, NOW),
+            Err(ExchangeError::InvalidOrder(_))
+        ));
+        let too_dear = order(s.alice, s.call, Side::Buy, MAX_PRICE_CENTS + 1, 1);
+        assert!(matches!(
+            s.exchange.place_order(too_dear, NOW),
+            Err(ExchangeError::InvalidOrder(_))
+        ));
+    }
+
+    #[test]
+    fn expired_series_rejects_orders() {
+        let mut s = setup();
+        assert_eq!(
+            s.exchange
+                .place_order(order(s.alice, s.call, Side::Buy, 100, 1), EXPIRY),
+            Err(ExchangeError::SeriesExpired(s.call))
+        );
+    }
+
+    #[test]
+    fn cancel_works_once_and_only_for_open_orders() {
+        let mut s = setup();
+        let receipt = s
+            .exchange
+            .place_order(order(s.alice, s.call, Side::Buy, 100, 3), NOW)
+            .unwrap();
+        let cancelled = s.exchange.cancel_order(receipt.order_id).unwrap();
+        assert_eq!(cancelled.cancelled, Quantity::new(3));
+        assert_eq!(
+            s.exchange.cancel_order(receipt.order_id),
+            Err(ExchangeError::UnknownOrder(receipt.order_id))
+        );
+    }
+
+    #[test]
+    fn fully_filled_maker_can_no_longer_be_cancelled() {
+        let mut s = setup();
+        let maker = s
+            .exchange
+            .place_order(order(s.alice, s.call, Side::Sell, 500, 2), NOW)
+            .unwrap();
+        s.exchange
+            .place_order(order(s.bob, s.call, Side::Buy, 500, 2), NOW)
+            .unwrap();
+        assert_eq!(
+            s.exchange.cancel_order(maker.order_id),
+            Err(ExchangeError::UnknownOrder(maker.order_id))
+        );
+    }
+
+    #[test]
+    fn cancel_orders_of_only_touches_that_account() {
+        let mut s = setup();
+        s.exchange
+            .place_order(order(s.alice, s.call, Side::Buy, 100, 1), NOW)
+            .unwrap();
+        s.exchange
+            .place_order(order(s.alice, s.call, Side::Sell, 900, 1), NOW)
+            .unwrap();
+        let kept = s
+            .exchange
+            .place_order(order(s.bob, s.call, Side::Buy, 90, 1), NOW)
+            .unwrap();
+        assert_eq!(s.exchange.cancel_orders_of(s.alice), 2);
+        assert_eq!(s.exchange.cancel_orders_of(s.alice), 0);
+        assert!(s.exchange.cancel_order(kept.order_id).is_ok());
+    }
+
+    #[test]
+    fn exchange_survives_a_json_round_trip() {
+        let mut s = setup();
+        s.exchange
+            .place_order(order(s.alice, s.call, Side::Sell, 500, 5), NOW)
+            .unwrap();
+        s.exchange
+            .place_order(order(s.bob, s.call, Side::Buy, 500, 2), NOW)
+            .unwrap();
+        let json = serde_json::to_string(&s.exchange).unwrap();
+        let restored: Exchange = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, s.exchange);
     }
 }
