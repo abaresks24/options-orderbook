@@ -1,11 +1,12 @@
 //! End-to-end tests: a real server on a local port, driven over HTTP.
 
-use optbook::api::{AccountResponse, ErrorBody, SpotResponse};
+use optbook::api::{AccountResponse, ErrorBody, QuoteResponse, SpotResponse};
 use optbook::book::BookDepth;
 use optbook::config::Config;
-use optbook::exchange::{CancelReceipt, OrderReceipt};
+use optbook::exchange::{CancelReceipt, OrderReceipt, SeriesInfo, SeriesStatus};
 use optbook::feed::Fixed;
 use optbook::persist::Snapshot;
+use optbook::pricing::SeriesQuote;
 use optbook::server;
 use optbook::types::{Cash, OptionKind, OptionSeries, Position, Price, Quantity, Timestamp, Trade};
 use reqwest::{Client, StatusCode};
@@ -264,4 +265,100 @@ async fn invalid_requests_get_clear_errors() {
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(message.contains("expiry"), "{message}");
+}
+
+#[tokio::test]
+async fn pricing_endpoints_agree_with_the_model() {
+    let server = TestServer::start().await;
+    let maker = server.open_account(5).await;
+    let call = server
+        .create_call(10_000, Timestamp::now().plus_secs(30 * 86_400))
+        .await;
+
+    let chain: Vec<SeriesQuote> = server.get("/chain").await;
+    assert_eq!(chain.len(), 1);
+    // Deep in the money: worth at least its intrinsic value of 30.00.
+    assert!(chain[0].theo > 30.0);
+    assert!(chain[0].greeks.delta > 0.5 && chain[0].greeks.delta <= 1.0);
+
+    // Quote around the theoretical price, then read the implied volatility
+    // back from the middle of the book.
+    let theo_cents = (chain[0].theo * 100.0).round() as u64;
+    server.limit(&maker, &call, "buy", theo_cents - 50, 1).await;
+    server
+        .limit(&maker, &call, "sell", theo_cents + 50, 1)
+        .await;
+
+    let quote: QuoteResponse = server.get(&format!("/series/{}/quote", call.id)).await;
+    assert_eq!(quote.spot, SPOT);
+    assert!((quote.theo - chain[0].theo).abs() < 0.01);
+    assert_eq!(quote.best_bid, Some(Price::from_cents(theo_cents - 50)));
+    let implied = quote.implied_volatility.unwrap();
+    assert!((implied - 0.6).abs() < 0.01, "implied = {implied}");
+}
+
+#[tokio::test]
+async fn expired_call_is_exercised_automatically() {
+    let server = TestServer::start().await;
+    let writer = server.open_account(10).await;
+    let buyer = server.open_account(0).await;
+
+    // A call struck at 100.00 that expires in two seconds.
+    let call = server
+        .create_call(10_000, Timestamp::now().plus_secs(2))
+        .await;
+    server.limit(&writer, &call, "sell", 2_500, 4).await;
+    let fill = server.limit(&buyer, &call, "buy", 2_500, 4).await;
+    assert_eq!(fill.filled, Quantity::new(4));
+    // An order still resting at expiry must be cancelled by the settlement.
+    server.limit(&writer, &call, "sell", 9_000, 1).await;
+
+    // The settlement task polls once per second.
+    let mut status = SeriesStatus::Active;
+    for _ in 0..100 {
+        let series: Vec<SeriesInfo> = server.get("/series").await;
+        status = series[0].status;
+        if status != SeriesStatus::Active {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Underlying at 130.00 against a strike of 100.00: in the money.
+    assert_eq!(
+        status,
+        SeriesStatus::Settled {
+            settlement_price: SPOT,
+            exercised: true,
+        }
+    );
+
+    // Buyer: paid 4 * 25.00 of premium, then 4 * 100.00 for 4 units.
+    let buyer = server.account(&buyer).await;
+    assert_eq!(buyer.cash, Cash::from_cents(START_CASH - 10_000 - 40_000));
+    assert_eq!(buyer.underlying, Quantity::new(4));
+    assert!(buyer.positions.is_empty());
+    assert_eq!(buyer.locked_cash, Cash::ZERO);
+    // Writer: received the premium and the strikes, delivered 4 units.
+    let writer = server.account(&writer).await;
+    assert_eq!(writer.cash, Cash::from_cents(START_CASH + 10_000 + 40_000));
+    assert_eq!(writer.underlying, Quantity::new(6));
+    assert_eq!(writer.locked_underlying, Quantity::ZERO);
+
+    let depth: BookDepth = server.get(&format!("/series/{}/book", call.id)).await;
+    assert_eq!(depth, BookDepth::default());
+
+    // A settled series refuses new orders.
+    let (status, _) = server
+        .post_rejected(
+            "/orders",
+            json!({
+                "account": buyer.id,
+                "series": call.id,
+                "side": "buy",
+                "kind": { "type": "limit", "price": 100 },
+                "quantity": 1,
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
 }
