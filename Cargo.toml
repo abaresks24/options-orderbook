@@ -33,3 +33,7 @@ tokio = { version = "1", features = ["test-util"] }
 [[bench]]
 name = "matching"
 harness = false
+
+[[bench]]
+name = "pricing"
+harness = false
