@@ -202,6 +202,50 @@ impl OrderBook {
         Ok(result)
     }
 
+    /// Removes a resting order and returns it.
+    pub fn cancel(&mut self, id: OrderId) -> Result<RestingOrder, BookError> {
+        let unknown = BookError::UnknownOrder(id);
+        let Some((side, price)) = self.index.remove(&id) else {
+            return Err(unknown);
+        };
+        let levels = &mut self.sides[side];
+        let Some(queue) = levels.get_mut(&price) else {
+            return Err(unknown);
+        };
+        let Some(position) = queue.iter().position(|order| order.id == id) else {
+            return Err(unknown);
+        };
+        let Some(order) = queue.remove(position) else {
+            return Err(unknown);
+        };
+        if queue.is_empty() {
+            levels.remove(&price);
+        }
+        Ok(order)
+    }
+
+    /// Empties the book and returns every order that was resting.
+    pub fn cancel_all(&mut self) -> Vec<RestingOrder> {
+        let orders = self.orders().copied().collect();
+        *self = Self::new();
+        orders
+    }
+
+    /// Every resting order: bids first, then asks.
+    pub fn orders(&self) -> impl Iterator<Item = &RestingOrder> {
+        let bids = self.sides.bids.values();
+        let asks = self.sides.asks.values();
+        bids.chain(asks).flatten()
+    }
+
+    /// Ids of every order `account` has resting in this book.
+    pub fn orders_of(&self, account: AccountId) -> Vec<OrderId> {
+        self.orders()
+            .filter(|order| order.account == account)
+            .map(|order| order.id)
+            .collect()
+    }
+
     pub fn best_bid(&self) -> Option<Price> {
         self.sides.bids.keys().next_back().copied()
     }
@@ -423,6 +467,62 @@ mod tests {
         let result = place(&mut book, 1, BOB, Side::Sell, OrderKind::Market, 3);
         assert!(result.fills.is_empty());
         assert_eq!(result.unfilled, qty(3));
+        assert!(book.is_empty());
+    }
+
+    #[test]
+    fn cancel_removes_the_order_and_its_empty_level() {
+        let mut book = OrderBook::new();
+        place(&mut book, 1, ALICE, Side::Buy, limit(100), 5);
+        let cancelled = book.cancel(OrderId::new(1)).unwrap();
+        assert_eq!(cancelled.remaining, qty(5));
+        assert!(book.is_empty());
+        assert_eq!(book.depth(5), BookDepth::default());
+    }
+
+    #[test]
+    fn cancel_keeps_the_other_orders_at_the_level() {
+        let mut book = OrderBook::new();
+        place(&mut book, 1, ALICE, Side::Buy, limit(100), 5);
+        place(&mut book, 2, BOB, Side::Buy, limit(100), 7);
+        book.cancel(OrderId::new(1)).unwrap();
+        let level = book.depth(1).bids[0];
+        assert_eq!((level.quantity, level.orders), (qty(7), 1));
+    }
+
+    #[test]
+    fn cancelling_twice_or_after_a_fill_fails() {
+        let mut book = OrderBook::new();
+        place(&mut book, 1, ALICE, Side::Sell, limit(100), 1);
+        place(&mut book, 2, BOB, Side::Buy, limit(100), 1);
+        assert_eq!(
+            book.cancel(OrderId::new(1)),
+            Err(BookError::UnknownOrder(OrderId::new(1)))
+        );
+        assert_eq!(
+            book.cancel(OrderId::new(99)),
+            Err(BookError::UnknownOrder(OrderId::new(99)))
+        );
+    }
+
+    #[test]
+    fn orders_of_lists_one_account_only() {
+        let mut book = OrderBook::new();
+        place(&mut book, 1, ALICE, Side::Buy, limit(90), 1);
+        place(&mut book, 2, BOB, Side::Buy, limit(91), 1);
+        place(&mut book, 3, ALICE, Side::Sell, limit(110), 1);
+        assert_eq!(
+            book.orders_of(ALICE),
+            vec![OrderId::new(1), OrderId::new(3)]
+        );
+    }
+
+    #[test]
+    fn cancel_all_returns_every_resting_order() {
+        let mut book = OrderBook::new();
+        place(&mut book, 1, ALICE, Side::Buy, limit(90), 1);
+        place(&mut book, 2, BOB, Side::Sell, limit(110), 1);
+        assert_eq!(book.cancel_all().len(), 2);
         assert!(book.is_empty());
     }
 }
