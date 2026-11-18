@@ -4,7 +4,7 @@
 //! current time in, which makes every rule here testable without waiting.
 
 use crate::book::{BookDepth, BookError, Exposure, OrderBook};
-use crate::ledger::{Account, Ledger, LedgerError};
+use crate::ledger::{Account, Ledger, LedgerError, Settlement};
 use crate::types::{
     AccountId, Cash, OptionKind, OptionSeries, OrderDraft, OrderId, OrderKind, Position, Price,
     Quantity, SeriesDraft, SeriesId, Side, Timestamp, Trade, TradeId, MAX_ORDER_QUANTITY,
@@ -137,6 +137,15 @@ pub struct AccountView {
     pub underlying: Quantity,
     pub locked: Collateral,
     pub positions: BTreeMap<SeriesId, Position>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettlementReport {
+    pub series: SeriesId,
+    pub settlement_price: Price,
+    pub exercised: bool,
+    pub cancelled_orders: usize,
+    pub settlements: Vec<Settlement>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -425,6 +434,68 @@ impl Exchange {
                 .ok_or(LedgerError::Overflow)?;
         }
         Ok(total)
+    }
+
+    /// Settles an expired series against the underlying price. If the option
+    /// is in the money it is exercised: the underlying and the strike change
+    /// hands. Otherwise everyone keeps what they had locked.
+    pub fn settle(
+        &mut self,
+        series: SeriesId,
+        settlement_price: Price,
+        now: Timestamp,
+    ) -> Result<SettlementReport, ExchangeError> {
+        let Some(state) = self.series.get_mut(&series) else {
+            return Err(ExchangeError::UnknownSeries(series));
+        };
+        if state.status != SeriesStatus::Active {
+            return Err(ExchangeError::SeriesSettled(series));
+        }
+        if now < state.spec.expiry {
+            return Err(ExchangeError::NotYetExpired(series));
+        }
+
+        let OptionSeries { kind, strike, .. } = state.spec;
+        // Exercising is only worth it when the option has intrinsic value.
+        let exercised = !kind.payoff(settlement_price, strike).is_zero();
+        let settlements = self.ledger.settle_series(series, kind, strike, exercised)?;
+
+        let cancelled = state.book.cancel_all();
+        for order in &cancelled {
+            self.open_orders.remove(&order.id);
+        }
+        state.status = SeriesStatus::Settled {
+            settlement_price,
+            exercised,
+        };
+        Ok(SettlementReport {
+            series,
+            settlement_price,
+            exercised,
+            cancelled_orders: cancelled.len(),
+            settlements,
+        })
+    }
+
+    /// Series whose expiry has passed but that are not settled yet.
+    pub fn due_for_settlement(&self, now: Timestamp) -> Vec<SeriesId> {
+        self.series
+            .values()
+            .filter(|state| state.status == SeriesStatus::Active && now >= state.spec.expiry)
+            .map(|state| state.spec.id)
+            .collect()
+    }
+
+    /// Settles every series that is due, all at the same underlying price.
+    pub fn settle_expired(
+        &mut self,
+        settlement_price: Price,
+        now: Timestamp,
+    ) -> Vec<Result<SettlementReport, ExchangeError>> {
+        self.due_for_settlement(now)
+            .into_iter()
+            .map(|series| self.settle(series, settlement_price, now))
+            .collect()
     }
 }
 
@@ -895,5 +966,116 @@ mod tests {
         let receipt = s.exchange.place_order(market_buy(exact), NOW).unwrap();
         assert_eq!(receipt.filled, Quantity::new(1));
         assert_eq!(balances(&s.exchange, exact), (10_000, 0));
+    }
+
+    #[test]
+    fn in_the_money_call_is_exercised_at_expiry() {
+        let mut s = setup();
+        s.exchange
+            .place_order(order(s.alice, s.call, Side::Sell, 500, 2), NOW)
+            .unwrap();
+        s.exchange
+            .place_order(order(s.bob, s.call, Side::Buy, 500, 2), NOW)
+            .unwrap();
+        // A leftover order that settlement must cancel.
+        s.exchange
+            .place_order(order(s.alice, s.call, Side::Sell, 900, 1), NOW)
+            .unwrap();
+
+        // Underlying at 130.00, strike 100.00: the call is exercised.
+        let report = s
+            .exchange
+            .settle(s.call, Price::from_cents(13_000), EXPIRY)
+            .unwrap();
+        assert!(report.exercised);
+        assert_eq!(report.cancelled_orders, 1);
+        assert_eq!(report.settlements.len(), 2);
+
+        // Bob paid 2 * 5.00 of premium, then 2 * 100.00 for 2 units.
+        assert_eq!(
+            balances(&s.exchange, s.bob),
+            (START_CASH - 1_000 - 20_000, START_UNDERLYING + 2)
+        );
+        assert_eq!(
+            balances(&s.exchange, s.alice),
+            (START_CASH + 1_000 + 20_000, START_UNDERLYING - 2)
+        );
+        assert!(s.exchange.account(s.bob).unwrap().positions.is_empty());
+        // Nothing is locked any more.
+        assert_eq!(locked(&s.exchange, s.bob), (0, 0));
+        assert_eq!(locked(&s.exchange, s.alice), (0, 0));
+        let (_, depth) = s.exchange.series_book(s.call, 5).unwrap();
+        assert_eq!(depth, BookDepth::default());
+    }
+
+    #[test]
+    fn out_of_the_money_call_gives_everything_back() {
+        let mut s = setup();
+        s.exchange
+            .place_order(order(s.alice, s.call, Side::Sell, 500, 2), NOW)
+            .unwrap();
+        s.exchange
+            .place_order(order(s.bob, s.call, Side::Buy, 500, 2), NOW)
+            .unwrap();
+
+        // Underlying at 90.00, below the strike: not exercised.
+        let report = s
+            .exchange
+            .settle(s.call, Price::from_cents(9_000), EXPIRY)
+            .unwrap();
+        assert!(!report.exercised);
+        // Only the premium changed hands; the collateral is free again.
+        assert_eq!(
+            balances(&s.exchange, s.bob),
+            (START_CASH - 1_000, START_UNDERLYING)
+        );
+        assert_eq!(
+            balances(&s.exchange, s.alice),
+            (START_CASH + 1_000, START_UNDERLYING)
+        );
+        assert_eq!(locked(&s.exchange, s.bob), (0, 0));
+    }
+
+    #[test]
+    fn settlement_happens_at_expiry_and_only_once() {
+        let mut s = setup();
+        let spot = Price::from_cents(13_000);
+        assert_eq!(
+            s.exchange.settle(s.call, spot, NOW),
+            Err(ExchangeError::NotYetExpired(s.call))
+        );
+        assert!(s.exchange.due_for_settlement(NOW).is_empty());
+        assert_eq!(s.exchange.due_for_settlement(EXPIRY), vec![s.call]);
+
+        s.exchange.settle(s.call, spot, EXPIRY).unwrap();
+        assert_eq!(
+            s.exchange.settle(s.call, spot, EXPIRY),
+            Err(ExchangeError::SeriesSettled(s.call))
+        );
+        assert!(s.exchange.due_for_settlement(EXPIRY).is_empty());
+        assert_eq!(
+            s.exchange
+                .place_order(order(s.alice, s.call, Side::Buy, 100, 1), EXPIRY),
+            Err(ExchangeError::SeriesSettled(s.call))
+        );
+    }
+
+    #[test]
+    fn settle_expired_settles_only_what_is_due() {
+        let mut s = setup();
+        let later = SeriesDraft {
+            expiry: EXPIRY.plus_secs(1_000),
+            ..draft(OptionKind::Call)
+        };
+        let later = s.exchange.create_series(later, NOW).unwrap().id;
+        let spot = Price::from_cents(13_000);
+
+        assert!(s.exchange.settle_expired(spot, NOW).is_empty());
+        let reports = s.exchange.settle_expired(spot, EXPIRY);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].as_ref().unwrap().series, s.call);
+
+        let (info, _) = s.exchange.series_book(later, 1).unwrap();
+        assert_eq!(info.status, SeriesStatus::Active);
     }
 }
