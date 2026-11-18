@@ -151,6 +151,44 @@ pub fn greeks(kind: OptionKind, inputs: &BsInputs) -> Result<Greeks, PricingErro
         theta,
     })
 }
+
+const MIN_VOLATILITY: f64 = 1e-4;
+const MAX_VOLATILITY: f64 = 10.0;
+const BISECTION_STEPS: usize = 60;
+
+/// The volatility at which the model reproduces `market_price`.
+///
+/// The price grows with volatility, so a bisection always converges when a
+/// solution exists. `inputs.volatility` is ignored.
+pub fn implied_volatility(
+    kind: OptionKind,
+    market_price: f64,
+    inputs: &BsInputs,
+) -> Result<f64, PricingError> {
+    let price_at = |volatility: f64| {
+        price(
+            kind,
+            &BsInputs {
+                volatility,
+                ..*inputs
+            },
+        )
+    };
+    let (mut low, mut high) = (MIN_VOLATILITY, MAX_VOLATILITY);
+    if !(price_at(low)?..=price_at(high)?).contains(&market_price) {
+        return Err(PricingError::NoImpliedVolatility(market_price));
+    }
+    for _ in 0..BISECTION_STEPS {
+        let mid = 0.5 * (low + high);
+        if price_at(mid)? < market_price {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    Ok(0.5 * (low + high))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,6 +253,28 @@ mod tests {
             / (2.0 * bump);
         let delta = greeks(OptionKind::Call, &TEXTBOOK).unwrap().delta;
         assert!(close(slope, delta, 1e-4));
+    }
+
+    #[test]
+    fn implied_volatility_recovers_the_input() {
+        for volatility in [0.1, 0.35, 0.9, 2.0] {
+            let inputs = BsInputs {
+                volatility,
+                ..TEXTBOOK
+            };
+            let premium = price(OptionKind::Put, &inputs).unwrap();
+            let implied = implied_volatility(OptionKind::Put, premium, &TEXTBOOK).unwrap();
+            assert!(close(implied, volatility, 1e-6), "vol {volatility}");
+        }
+    }
+
+    #[test]
+    fn implied_volatility_rejects_impossible_prices() {
+        // A call can never be worth more than the underlying itself.
+        assert_eq!(
+            implied_volatility(OptionKind::Call, 150.0, &TEXTBOOK),
+            Err(PricingError::NoImpliedVolatility(150.0))
+        );
     }
 
     #[test]
