@@ -322,6 +322,91 @@ impl fmt::Display for TradeId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    Buy,
+    Sell,
+}
+
+impl Side {
+    /// The side an order trades against.
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::Buy => Self::Sell,
+            Self::Sell => Self::Buy,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptionKind {
+    Call,
+    Put,
+}
+
+impl OptionKind {
+    /// Cash paid per contract at expiry when the underlying settles at `spot`.
+    pub fn payoff(self, spot: Price, strike: Price) -> Price {
+        match self {
+            Self::Call => spot.saturating_sub(strike),
+            Self::Put => strike.saturating_sub(spot),
+        }
+    }
+}
+
+/// A series as a client asks for it, before the exchange assigns an id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeriesDraft {
+    pub kind: OptionKind,
+    pub strike: Price,
+    pub expiry: Timestamp,
+}
+
+/// A European, cash-settled option listed on the exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptionSeries {
+    pub id: SeriesId,
+    pub kind: OptionKind,
+    pub strike: Price,
+    pub expiry: Timestamp,
+}
+
+/// How an order is priced. A market order has no price at all, so "market
+/// order with a limit price" cannot be represented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum OrderKind {
+    Limit { price: Price },
+    Market,
+}
+
+/// An order as a client submits it, before the exchange assigns an id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderDraft {
+    pub account: AccountId,
+    pub series: SeriesId,
+    pub side: Side,
+    pub kind: OrderKind,
+    pub quantity: Quantity,
+}
+
+/// An execution between a resting (maker) order and an incoming (taker) one.
+/// It always happens at the maker's price.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trade {
+    pub id: TradeId,
+    pub series: SeriesId,
+    pub price: Price,
+    pub quantity: Quantity,
+    pub buyer: AccountId,
+    pub seller: AccountId,
+    pub maker_order: OrderId,
+    pub taker_order: OrderId,
+    pub timestamp: Timestamp,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,5 +479,41 @@ mod tests {
         assert_eq!(AccountId::new(8).to_string(), "8");
         assert_eq!(SeriesId::new(9).to_string(), "9");
         assert_eq!(TradeId::new(10).to_string(), "10");
+    }
+
+    #[test]
+    fn sides_are_opposite() {
+        assert_eq!(Side::Buy.opposite(), Side::Sell);
+        assert_eq!(Side::Sell.opposite(), Side::Buy);
+    }
+
+    #[test]
+    fn payoff_is_floored_at_zero() {
+        let strike = Price::from_cents(10_000);
+        let above = Price::from_cents(12_500);
+        let below = Price::from_cents(9_000);
+        assert_eq!(
+            OptionKind::Call.payoff(above, strike),
+            Price::from_cents(2_500)
+        );
+        assert_eq!(OptionKind::Call.payoff(below, strike), Price::from_cents(0));
+        assert_eq!(
+            OptionKind::Put.payoff(below, strike),
+            Price::from_cents(1_000)
+        );
+        assert_eq!(OptionKind::Put.payoff(above, strike), Price::from_cents(0));
+    }
+
+    #[test]
+    fn order_kind_json_shape() {
+        let limit = OrderKind::Limit {
+            price: Price::from_cents(1200),
+        };
+        assert_eq!(
+            serde_json::to_string(&limit).unwrap(),
+            r#"{"type":"limit","price":1200}"#
+        );
+        let market: OrderKind = serde_json::from_str(r#"{"type":"market"}"#).unwrap();
+        assert_eq!(market, OrderKind::Market);
     }
 }

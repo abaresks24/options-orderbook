@@ -6,4 +6,5 @@ description = "Off-chain order book and matching engine for cash-settled Europea
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
