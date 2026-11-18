@@ -3,11 +3,12 @@
 //! This is plain synchronous code with no clock and no I/O. Callers pass the
 //! current time in, which makes every rule here testable without waiting.
 
-use crate::book::{BookDepth, BookError, OrderBook};
+use crate::book::{BookDepth, BookError, Exposure, OrderBook};
 use crate::ledger::{Account, Ledger, LedgerError};
 use crate::types::{
-    AccountId, Cash, OptionSeries, OrderDraft, OrderId, OrderKind, Price, Quantity, SeriesDraft,
-    SeriesId, Side, Timestamp, Trade, TradeId, MAX_ORDER_QUANTITY, MAX_PRICE_CENTS,
+    AccountId, Cash, OptionKind, OptionSeries, OrderDraft, OrderId, OrderKind, Position, Price,
+    Quantity, SeriesDraft, SeriesId, Side, Timestamp, Trade, TradeId, MAX_ORDER_QUANTITY,
+    MAX_PRICE_CENTS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -33,6 +34,13 @@ pub enum ExchangeError {
     InvalidOrder(&'static str),
     #[error("a deposit must add something and cannot be negative")]
     InvalidDeposit,
+    #[error(
+        "not enough collateral: with this order the account must hold {}.{:02} in cash and {} units of the underlying",
+        .needed.cash.cents() / 100,
+        .needed.cash.cents() % 100,
+        .needed.underlying.contracts()
+    )]
+    InsufficientCollateral { needed: Collateral },
     #[error(transparent)]
     Book(#[from] BookError),
     #[error(transparent)]
@@ -97,6 +105,38 @@ pub struct CancelReceipt {
     pub order_id: OrderId,
     pub series: SeriesId,
     pub cancelled: Quantity,
+}
+
+/// What an account must keep available to honour its positions and its
+/// resting orders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Collateral {
+    pub cash: Cash,
+    pub underlying: Quantity,
+}
+
+impl Collateral {
+    fn checked_add(self, other: Self) -> Option<Self> {
+        Some(Self {
+            cash: self.cash.checked_add(other.cash)?,
+            underlying: self.underlying + other.underlying,
+        })
+    }
+
+    /// Whether an account holding `account`'s balances has at least this.
+    fn is_covered_by(self, account: &Account) -> bool {
+        self.cash <= account.cash && self.underlying <= account.underlying
+    }
+}
+
+/// An account as shown to clients: what it holds, and how much of that is
+/// locked as collateral.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountView {
+    pub cash: Cash,
+    pub underlying: Quantity,
+    pub locked: Collateral,
+    pub positions: BTreeMap<SeriesId, Position>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +271,15 @@ impl Exchange {
             return Err(ExchangeError::SeriesExpired(draft.series));
         }
 
+        // The account must be able to back the order before it reaches the book.
+        let premium = match (draft.side, draft.kind) {
+            (Side::Sell, _) => Some(Cash::ZERO),
+            (Side::Buy, OrderKind::Limit { price }) => Cash::notional(price, draft.quantity),
+            (Side::Buy, OrderKind::Market) => state.book.market_buy_cost(draft.quantity),
+        };
+        let premium = premium.ok_or(LedgerError::Overflow)?;
+        self.check_collateral(&draft, premium)?;
+
         let Some(state) = self.series.get_mut(&draft.series) else {
             return Err(ExchangeError::UnknownSeries(draft.series));
         };
@@ -311,6 +360,72 @@ impl Exchange {
         }
         cancelled
     }
+
+    /// What `account` holds and how much of it is locked.
+    pub fn account_view(&self, id: AccountId) -> Result<AccountView, ExchangeError> {
+        let account = self.ledger.account(id)?;
+        Ok(AccountView {
+            cash: account.cash,
+            underlying: account.underlying,
+            locked: self.required_collateral(id, None)?,
+            positions: account.positions.clone(),
+        })
+    }
+
+    /// Refuses an order the account could not honour.
+    ///
+    /// Nothing is set aside when an order is accepted. Instead, what the
+    /// account needs is recomputed from scratch, as if the new order were
+    /// already in the book, and compared with what the account holds.
+    fn check_collateral(&self, draft: &OrderDraft, premium: Cash) -> Result<(), ExchangeError> {
+        let pending = match draft.side {
+            Side::Buy => Exposure {
+                buy_quantity: draft.quantity,
+                buy_premium: premium,
+                sell_quantity: Quantity::ZERO,
+            },
+            Side::Sell => Exposure {
+                sell_quantity: draft.quantity,
+                ..Exposure::default()
+            },
+        };
+        let needed = self.required_collateral(draft.account, Some((draft.series, pending)))?;
+        if needed.is_covered_by(self.ledger.account(draft.account)?) {
+            Ok(())
+        } else {
+            Err(ExchangeError::InsufficientCollateral { needed })
+        }
+    }
+
+    /// Everything `account` must hold: the sum, over every active series, of
+    /// what its position and its resting orders require. `pending` adds an
+    /// order that is not in the book yet.
+    fn required_collateral(
+        &self,
+        account: AccountId,
+        pending: Option<(SeriesId, Exposure)>,
+    ) -> Result<Collateral, ExchangeError> {
+        let holder = self.ledger.account(account)?;
+        let mut total = Collateral::default();
+        for state in self.series.values() {
+            if state.status != SeriesStatus::Active {
+                continue;
+            }
+            let mut resting = state.book.exposure_of(account);
+            if let Some((series, order)) = pending {
+                if series == state.spec.id {
+                    resting = resting.and_then(|exposure| exposure.checked_add(order));
+                }
+            }
+            let needed = resting.and_then(|resting| {
+                series_collateral(&state.spec, holder.position(state.spec.id), resting)
+            });
+            total = needed
+                .and_then(|needed| total.checked_add(needed))
+                .ok_or(LedgerError::Overflow)?;
+        }
+        Ok(total)
+    }
 }
 
 /// Hands out 1, 2, 3, ... from a counter.
@@ -319,10 +434,47 @@ fn next_id(counter: &mut u64) -> u64 {
     *counter
 }
 
+/// What one series requires from an account that holds `position` contracts
+/// and has `resting` orders in its book. `None` on overflow.
+///
+/// Exercising an option swaps one unit of the underlying against the strike,
+/// and both sides of that swap are funded in advance:
+///
+/// - call: the buyer locks the strike in cash, the writer locks the underlying;
+/// - put: the buyer locks the underlying, the writer locks the strike in cash.
+///
+/// Resting orders count as if they were already filled, and bids also lock
+/// the premium they would pay.
+fn series_collateral(
+    spec: &OptionSeries,
+    position: Position,
+    resting: Exposure,
+) -> Option<Collateral> {
+    let position = position.contracts();
+    let buys = i64::try_from(resting.buy_quantity.contracts()).ok()?;
+    let sells = i64::try_from(resting.sell_quantity.contracts()).ok()?;
+
+    // The largest long and the largest short the account could end up with:
+    // every bid fills, or every offer fills.
+    let long = position.checked_add(buys)?.max(0);
+    let short = sells.checked_sub(position)?.max(0);
+    let long = Quantity::new(u64::try_from(long).ok()?);
+    let short = Quantity::new(u64::try_from(short).ok()?);
+
+    let (pays_strike, delivers_underlying) = match spec.kind {
+        OptionKind::Call => (long, short),
+        OptionKind::Put => (short, long),
+    };
+    let strikes = Cash::notional(spec.strike, pays_strike)?;
+    Some(Collateral {
+        cash: strikes.checked_add(resting.buy_premium)?,
+        underlying: delivers_underlying,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{OptionKind, Position};
 
     const NOW: Timestamp = Timestamp::from_secs(1_000);
     const EXPIRY: Timestamp = Timestamp::from_secs(2_000);
@@ -385,6 +537,11 @@ mod tests {
     fn balances(exchange: &Exchange, id: AccountId) -> (i64, u64) {
         let account = exchange.account(id).unwrap();
         (account.cash.cents(), account.underlying.contracts())
+    }
+
+    fn locked(exchange: &Exchange, id: AccountId) -> (i64, u64) {
+        let locked = exchange.account_view(id).unwrap().locked;
+        (locked.cash.cents(), locked.underlying.contracts())
     }
 
     #[test]
@@ -605,5 +762,138 @@ mod tests {
         let json = serde_json::to_string(&s.exchange).unwrap();
         let restored: Exchange = serde_json::from_str(&json).unwrap();
         assert_eq!(restored, s.exchange);
+    }
+
+    #[test]
+    fn writing_a_call_locks_the_underlying() {
+        let mut s = setup();
+        // Offering 10 calls locks 10 units, even before anyone buys them.
+        s.exchange
+            .place_order(order(s.alice, s.call, Side::Sell, 500, 10), NOW)
+            .unwrap();
+        assert_eq!(locked(&s.exchange, s.alice), (0, 10));
+
+        // Alice holds 50 units: 41 more contracts would need 51.
+        let too_many = order(s.alice, s.call, Side::Sell, 500, 41);
+        assert!(matches!(
+            s.exchange.place_order(too_many, NOW),
+            Err(ExchangeError::InsufficientCollateral { .. })
+        ));
+        // Cancelling frees the collateral again.
+        assert_eq!(s.exchange.cancel_orders_of(s.alice), 1);
+        assert_eq!(locked(&s.exchange, s.alice), (0, 0));
+    }
+
+    #[test]
+    fn buying_a_call_locks_the_strike_and_the_premium() {
+        let mut s = setup();
+        // A bid for 4 calls at 5.00: 4 * 100.00 of strike + 4 * 5.00 of premium.
+        s.exchange
+            .place_order(order(s.bob, s.call, Side::Buy, 500, 4), NOW)
+            .unwrap();
+        assert_eq!(locked(&s.exchange, s.bob), (42_000, 0));
+
+        // Once filled, the premium is paid and only the strike stays locked.
+        s.exchange
+            .place_order(order(s.alice, s.call, Side::Sell, 500, 4), NOW)
+            .unwrap();
+        assert_eq!(locked(&s.exchange, s.bob), (40_000, 0));
+        assert_eq!(locked(&s.exchange, s.alice), (0, 4));
+    }
+
+    #[test]
+    fn a_buyer_without_the_strike_is_refused() {
+        let mut s = setup();
+        let poor = open(&mut s.exchange, 15_000, 0);
+        // One call needs 100.00 + 5.00: fine. Two would need 210.00.
+        s.exchange
+            .place_order(order(poor, s.call, Side::Buy, 500, 1), NOW)
+            .unwrap();
+        let second = s
+            .exchange
+            .place_order(order(poor, s.call, Side::Buy, 500, 1), NOW);
+        assert!(matches!(
+            second,
+            Err(ExchangeError::InsufficientCollateral { .. })
+        ));
+    }
+
+    #[test]
+    fn a_put_locks_the_opposite_assets() {
+        let mut s = setup();
+        let put = s
+            .exchange
+            .create_series(draft(OptionKind::Put), NOW)
+            .unwrap()
+            .id;
+        // The writer of a put must be able to pay the strike.
+        s.exchange
+            .place_order(order(s.alice, put, Side::Sell, 300, 5), NOW)
+            .unwrap();
+        assert_eq!(locked(&s.exchange, s.alice), (50_000, 0));
+        // The buyer must hold the underlying to deliver, plus the premium.
+        s.exchange
+            .place_order(order(s.bob, put, Side::Buy, 300, 5), NOW)
+            .unwrap();
+        assert_eq!(locked(&s.exchange, s.bob), (0, 5));
+
+        // With no underlying at all, a put cannot be bought.
+        let empty_handed = open(&mut s.exchange, START_CASH, 0);
+        s.exchange
+            .place_order(order(s.alice, put, Side::Sell, 300, 1), NOW)
+            .unwrap();
+        assert!(matches!(
+            s.exchange
+                .place_order(order(empty_handed, put, Side::Buy, 300, 1), NOW),
+            Err(ExchangeError::InsufficientCollateral { .. })
+        ));
+    }
+
+    #[test]
+    fn closing_a_position_needs_no_new_collateral() {
+        let mut s = setup();
+        s.exchange
+            .place_order(order(s.alice, s.call, Side::Sell, 500, 4), NOW)
+            .unwrap();
+        let buyer = open(&mut s.exchange, 42_000, 0);
+        s.exchange
+            .place_order(order(buyer, s.call, Side::Buy, 500, 4), NOW)
+            .unwrap();
+        // The buyer is long 4 with no underlying. Selling those 4 back is
+        // not writing a call: it must be accepted.
+        s.exchange
+            .place_order(order(buyer, s.call, Side::Sell, 600, 4), NOW)
+            .unwrap();
+        // Selling a fifth one would be writing a call without the underlying.
+        assert!(matches!(
+            s.exchange
+                .place_order(order(buyer, s.call, Side::Sell, 600, 1), NOW),
+            Err(ExchangeError::InsufficientCollateral { .. })
+        ));
+    }
+
+    #[test]
+    fn a_market_buy_is_checked_against_what_it_will_really_cost() {
+        let mut s = setup();
+        s.exchange
+            .place_order(order(s.alice, s.call, Side::Sell, 5_000, 1), NOW)
+            .unwrap();
+        let market_buy = |account| OrderDraft {
+            account,
+            series: s.call,
+            side: Side::Buy,
+            kind: OrderKind::Market,
+            quantity: Quantity::new(1),
+        };
+        // 100.00 of strike + 50.00 of premium are needed: 149.99 is not enough.
+        let short_of_a_cent = open(&mut s.exchange, 14_999, 0);
+        assert!(matches!(
+            s.exchange.place_order(market_buy(short_of_a_cent), NOW),
+            Err(ExchangeError::InsufficientCollateral { .. })
+        ));
+        let exact = open(&mut s.exchange, 15_000, 0);
+        let receipt = s.exchange.place_order(market_buy(exact), NOW).unwrap();
+        assert_eq!(receipt.filled, Quantity::new(1));
+        assert_eq!(balances(&s.exchange, exact), (10_000, 0));
     }
 }
