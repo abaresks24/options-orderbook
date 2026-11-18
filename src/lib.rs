@@ -15,5 +15,6 @@ pub mod engine;
 pub mod exchange;
 pub mod feed;
 pub mod ledger;
+pub mod market_maker;
 pub mod pricing;
 pub mod types;
