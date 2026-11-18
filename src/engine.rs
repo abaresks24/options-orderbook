@@ -8,8 +8,14 @@
 //! exchange, there is no `Mutex` and no possible data race.
 
 use crate::book::BookDepth;
-use crate::exchange::{AccountView, Exchange, ExchangeError, SeriesInfo};
-use crate::types::{AccountId, Cash, OptionSeries, Quantity, SeriesDraft, SeriesId, Timestamp};
+use crate::exchange::{
+    AccountView, CancelReceipt, Exchange, ExchangeError, OrderReceipt, QuoteUpdate, SeriesInfo,
+    SettlementReport,
+};
+use crate::types::{
+    AccountId, Cash, OptionSeries, OrderDraft, OrderId, Price, Quantity, SeriesDraft, SeriesId,
+    Timestamp, Trade,
+};
 use std::thread::{self, JoinHandle};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
@@ -65,6 +71,31 @@ enum Command {
         max_levels: usize,
         reply: Reply<ExchangeResult<(SeriesInfo, BookDepth)>>,
     },
+    PlaceOrder {
+        draft: OrderDraft,
+        now: Timestamp,
+        reply: Reply<ExchangeResult<OrderReceipt>>,
+    },
+    CancelOrder {
+        order: OrderId,
+        reply: Reply<ExchangeResult<CancelReceipt>>,
+    },
+    ReplaceQuotes {
+        update: QuoteUpdate,
+        now: Timestamp,
+        reply: Reply<ExchangeResult<Vec<OrderId>>>,
+    },
+    SettleExpired {
+        settlement_price: Price,
+        now: Timestamp,
+        reply: Reply<Vec<ExchangeResult<SettlementReport>>>,
+    },
+    Trades {
+        reply: Reply<Vec<Trade>>,
+    },
+    Snapshot {
+        reply: Reply<Exchange>,
+    },
 }
 
 /// How many commands may wait in the channel. When it is full, senders wait
@@ -118,6 +149,20 @@ fn handle(exchange: &mut Exchange, command: Command) {
             max_levels,
             reply,
         } => respond(reply, exchange.series_book(series, max_levels)),
+        Command::PlaceOrder { draft, now, reply } => {
+            respond(reply, exchange.place_order(draft, now));
+        }
+        Command::CancelOrder { order, reply } => respond(reply, exchange.cancel_order(order)),
+        Command::ReplaceQuotes { update, now, reply } => {
+            respond(reply, exchange.replace_quotes(update, now));
+        }
+        Command::SettleExpired {
+            settlement_price,
+            now,
+            reply,
+        } => respond(reply, exchange.settle_expired(settlement_price, now)),
+        Command::Trades { reply } => respond(reply, exchange.trades().to_vec()),
+        Command::Snapshot { reply } => respond(reply, exchange.clone()),
     }
 }
 
@@ -224,6 +269,53 @@ impl EngineHandle {
         })
         .await
     }
+
+    pub async fn place_order(
+        &self,
+        draft: OrderDraft,
+        now: Timestamp,
+    ) -> Result<OrderReceipt, EngineError> {
+        self.ask(|reply| Command::PlaceOrder { draft, now, reply })
+            .await
+    }
+
+    pub async fn cancel_order(&self, order: OrderId) -> Result<CancelReceipt, EngineError> {
+        self.ask(|reply| Command::CancelOrder { order, reply })
+            .await
+    }
+
+    pub async fn replace_quotes(
+        &self,
+        update: QuoteUpdate,
+        now: Timestamp,
+    ) -> Result<Vec<OrderId>, EngineError> {
+        self.ask(|reply| Command::ReplaceQuotes { update, now, reply })
+            .await
+    }
+
+    /// Settles every series that is past its expiry. One result per series.
+    pub async fn settle_expired(
+        &self,
+        settlement_price: Price,
+        now: Timestamp,
+    ) -> Result<Vec<Result<SettlementReport, ExchangeError>>, EngineError> {
+        self.request(|reply| Command::SettleExpired {
+            settlement_price,
+            now,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn trades(&self) -> Result<Vec<Trade>, EngineError> {
+        self.request(|reply| Command::Trades { reply }).await
+    }
+
+    /// A copy of the whole exchange, taken between two commands so it is
+    /// always consistent.
+    pub async fn snapshot(&self) -> Result<Exchange, EngineError> {
+        self.request(|reply| Command::Snapshot { reply }).await
+    }
 }
 
 #[cfg(test)]
@@ -286,6 +378,16 @@ mod tests {
 
         let account = engine.account(account).await.unwrap();
         assert_eq!(account.cash, Cash::from_cents(100));
+    }
+
+    #[tokio::test]
+    async fn snapshot_copies_the_whole_exchange() {
+        let mut exchange = Exchange::new();
+        exchange
+            .open_account(Cash::from_cents(5), Quantity::new(1))
+            .unwrap();
+        let (engine, _thread) = spawn(exchange.clone());
+        assert_eq!(engine.snapshot().await.unwrap(), exchange);
     }
 
     #[tokio::test]
