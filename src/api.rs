@@ -1,16 +1,19 @@
 //! The HTTP API. Handlers are thin: they decode JSON, hand the work to the
 //! engine thread and encode the answer. All money in the API is in cents.
 
-use crate::book::BookError;
+use crate::book::{BookDepth, BookError};
 use crate::engine::{EngineError, EngineHandle};
-use crate::exchange::{AccountView, ExchangeError};
+use crate::exchange::{AccountView, CancelReceipt, ExchangeError, OrderReceipt, SeriesInfo};
 use crate::feed::Spot;
 use crate::ledger::LedgerError;
-use crate::types::{AccountId, Cash, Position, Price, Quantity, SeriesId};
+use crate::types::{
+    AccountId, Cash, OptionSeries, OrderDraft, OrderId, Position, Price, Quantity, SeriesDraft,
+    SeriesId, Timestamp, Trade,
+};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -33,6 +36,11 @@ pub fn router(state: AppState) -> Router {
         .route("/accounts", post(open_account))
         .route("/accounts/{id}", get(get_account))
         .route("/accounts/{id}/deposit", post(deposit))
+        .route("/series", get(list_series).post(create_series))
+        .route("/series/{id}/book", get(book))
+        .route("/orders", post(place_order))
+        .route("/orders/{id}", delete(cancel_order))
+        .route("/trades", get(trades))
         .with_state(state)
 }
 
@@ -191,6 +199,45 @@ async fn deposit(
         .deposit(id, request.cash, request.underlying)
         .await?;
     Ok(Json(AccountResponse::new(id, account)))
+}
+
+async fn create_series(
+    State(state): State<AppState>,
+    Json(draft): Json<SeriesDraft>,
+) -> Result<(StatusCode, Json<OptionSeries>), ApiError> {
+    let series = state.engine.create_series(draft, Timestamp::now()).await?;
+    Ok((StatusCode::CREATED, Json(series)))
+}
+
+async fn list_series(State(state): State<AppState>) -> ApiResult<Vec<SeriesInfo>> {
+    Ok(Json(state.engine.list_series().await?))
+}
+
+/// How many price levels the book endpoint returns per side.
+const BOOK_LEVELS: usize = 10;
+
+async fn book(State(state): State<AppState>, Path(id): Path<SeriesId>) -> ApiResult<BookDepth> {
+    let (_, depth) = state.engine.series_book(id, BOOK_LEVELS).await?;
+    Ok(Json(depth))
+}
+
+async fn place_order(
+    State(state): State<AppState>,
+    Json(draft): Json<OrderDraft>,
+) -> Result<(StatusCode, Json<OrderReceipt>), ApiError> {
+    let receipt = state.engine.place_order(draft, Timestamp::now()).await?;
+    Ok((StatusCode::CREATED, Json(receipt)))
+}
+
+async fn cancel_order(
+    State(state): State<AppState>,
+    Path(id): Path<OrderId>,
+) -> ApiResult<CancelReceipt> {
+    Ok(Json(state.engine.cancel_order(id).await?))
+}
+
+async fn trades(State(state): State<AppState>) -> ApiResult<Vec<Trade>> {
+    Ok(Json(state.engine.trades().await?))
 }
 
 #[cfg(test)]
