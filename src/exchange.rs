@@ -148,6 +148,18 @@ pub struct SettlementReport {
     pub settlements: Vec<Settlement>,
 }
 
+/// A market maker's refresh: the quotes to withdraw and the ones to post.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuoteUpdate {
+    pub account: AccountId,
+    pub series: SeriesId,
+    /// Quotes from the previous refresh. Those already filled are skipped.
+    pub stale: Vec<OrderId>,
+    pub bid: Option<Price>,
+    pub ask: Option<Price>,
+    pub size: Quantity,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Exchange {
     series: BTreeMap<SeriesId, SeriesState>,
@@ -434,6 +446,45 @@ impl Exchange {
                 .ok_or(LedgerError::Overflow)?;
         }
         Ok(total)
+    }
+
+    /// Withdraws a market maker's previous quotes and posts the new ones.
+    /// Returns the ids of the new quotes that are resting in the book.
+    ///
+    /// Doing both in one call means no other order can slip in between the
+    /// cancel and the new quotes.
+    pub fn replace_quotes(
+        &mut self,
+        update: QuoteUpdate,
+        now: Timestamp,
+    ) -> Result<Vec<OrderId>, ExchangeError> {
+        for order in update.stale {
+            // A quote that was fully filled is no longer open: nothing to do.
+            let _ = self.cancel_order(order);
+        }
+        let mut resting = Vec::new();
+        for (side, price) in [(Side::Buy, update.bid), (Side::Sell, update.ask)] {
+            let Some(price) = price else { continue };
+            let draft = OrderDraft {
+                account: update.account,
+                series: update.series,
+                side,
+                kind: OrderKind::Limit { price },
+                quantity: update.size,
+            };
+            match self.place_order(draft, now) {
+                Ok(receipt) if receipt.resting.is_zero() => {}
+                Ok(receipt) => resting.push(receipt.order_id),
+                Err(error) => {
+                    // Do not leave half a quote behind.
+                    for order in resting {
+                        let _ = self.cancel_order(order);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(resting)
     }
 
     /// Settles an expired series against the underlying price. If the option
@@ -1077,5 +1128,57 @@ mod tests {
 
         let (info, _) = s.exchange.series_book(later, 1).unwrap();
         assert_eq!(info.status, SeriesStatus::Active);
+    }
+
+    #[test]
+    fn replace_quotes_swaps_old_quotes_for_new_ones() {
+        let mut s = setup();
+        let update = |stale: Vec<OrderId>, bid: u64, ask: u64| QuoteUpdate {
+            account: s.alice,
+            series: s.call,
+            stale,
+            bid: Some(Price::from_cents(bid)),
+            ask: Some(Price::from_cents(ask)),
+            size: Quantity::new(5),
+        };
+        let first = s
+            .exchange
+            .replace_quotes(update(Vec::new(), 950, 1_050), NOW)
+            .unwrap();
+        assert_eq!(first.len(), 2);
+
+        let second = s
+            .exchange
+            .replace_quotes(update(first, 960, 1_060), NOW)
+            .unwrap();
+        assert_eq!(second.len(), 2);
+
+        // Only the new quotes are left: one level per side.
+        let (_, depth) = s.exchange.series_book(s.call, 5).unwrap();
+        assert_eq!(depth.bids.len(), 1);
+        assert_eq!(depth.bids[0].price, Price::from_cents(960));
+        assert_eq!(depth.asks.len(), 1);
+        assert_eq!(depth.asks[0].price, Price::from_cents(1_060));
+    }
+
+    #[test]
+    fn replace_quotes_leaves_nothing_behind_when_one_side_is_refused() {
+        let mut s = setup();
+        // Enough cash to bid for one call, but no underlying to offer one.
+        let maker = open(&mut s.exchange, 20_000, 0);
+        let update = QuoteUpdate {
+            account: maker,
+            series: s.call,
+            stale: Vec::new(),
+            bid: Some(Price::from_cents(950)),
+            ask: Some(Price::from_cents(1_050)),
+            size: Quantity::new(1),
+        };
+        assert!(matches!(
+            s.exchange.replace_quotes(update, NOW),
+            Err(ExchangeError::InsufficientCollateral { .. })
+        ));
+        let (_, depth) = s.exchange.series_book(s.call, 5).unwrap();
+        assert_eq!(depth, BookDepth::default());
     }
 }
