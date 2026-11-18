@@ -107,8 +107,8 @@ impl Sub for Quantity {
     }
 }
 
-/// A signed amount of cash in cents. Unlike [`Price`] it can be negative: an
-/// option writer's balance goes down when a position settles against them.
+/// A signed amount of cash in cents. Unlike [`Price`] it can be negative,
+/// because it also measures cash flows: what an account pays is negative.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
@@ -347,7 +347,8 @@ pub enum OptionKind {
 }
 
 impl OptionKind {
-    /// Cash paid per contract at expiry when the underlying settles at `spot`.
+    /// Intrinsic value per contract when the underlying is at `spot`: what
+    /// exercising is worth, and zero when it is not worth exercising.
     pub fn payoff(self, spot: Price, strike: Price) -> Price {
         match self {
             Self::Call => spot.saturating_sub(strike),

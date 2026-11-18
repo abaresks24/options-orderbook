@@ -6,7 +6,9 @@
 //! computed with checked arithmetic first and written only if all of it
 //! succeeds: a failed operation never leaves the ledger half-updated.
 
-use crate::types::{AccountId, Cash, Position, Price, Quantity, QuantityTooLarge, SeriesId};
+use crate::types::{
+    AccountId, Cash, OptionKind, Position, Price, Quantity, QuantityTooLarge, SeriesId,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -54,6 +56,17 @@ impl Account {
             self.positions.insert(series, position);
         }
     }
+}
+
+/// What one account paid, received and delivered when a series settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settlement {
+    pub account: AccountId,
+    pub position: Position,
+    /// Positive when the strike was received, negative when it was paid.
+    pub cash_flow: Cash,
+    pub underlying_received: Quantity,
+    pub underlying_delivered: Quantity,
 }
 
 /// The balances of one account after an operation, computed but not yet
@@ -133,6 +146,72 @@ impl Ledger {
         Ok(())
     }
 
+    /// Closes every position in a series at its expiry.
+    ///
+    /// If the option is `exercised`, each contract becomes an exchange of one
+    /// unit of the underlying against the strike:
+    ///
+    /// | position   | pays         | receives     |
+    /// |------------|--------------|--------------|
+    /// | long call  | the strike   | 1 underlying |
+    /// | short call | 1 underlying | the strike   |
+    /// | long put   | 1 underlying | the strike   |
+    /// | short put  | the strike   | 1 underlying |
+    ///
+    /// If it is not exercised, nothing moves: everyone keeps what they had.
+    pub fn settle_series(
+        &mut self,
+        series: SeriesId,
+        kind: OptionKind,
+        strike: Price,
+        exercised: bool,
+    ) -> Result<Vec<Settlement>, LedgerError> {
+        let mut settlements = Vec::new();
+        let mut updates = Vec::new();
+        for (id, account) in &self.accounts {
+            let position = account.position(series);
+            if position.is_flat() {
+                continue;
+            }
+            let mut settlement = Settlement {
+                account: *id,
+                position,
+                cash_flow: Cash::ZERO,
+                underlying_received: Quantity::ZERO,
+                underlying_delivered: Quantity::ZERO,
+            };
+            if exercised {
+                let contracts = Quantity::new(position.contracts().unsigned_abs());
+                let strikes = Cash::notional(strike, contracts).ok_or(LedgerError::Overflow)?;
+                // A long call and a short put buy the underlying at the
+                // strike; a short call and a long put sell it.
+                let is_long = position > Position::FLAT;
+                let buys_underlying = (kind == OptionKind::Call) == is_long;
+                if buys_underlying {
+                    settlement.cash_flow = strikes.checked_neg().ok_or(LedgerError::Overflow)?;
+                    settlement.underlying_received = contracts;
+                } else {
+                    settlement.cash_flow = strikes;
+                    settlement.underlying_delivered = contracts;
+                }
+            }
+            let after = self.balances_after(
+                *id,
+                settlement.cash_flow,
+                settlement.underlying_received,
+                settlement.underlying_delivered,
+            )?;
+            settlements.push(settlement);
+            updates.push((*id, after));
+        }
+        // Every flow was computed without error: now write them all.
+        for (id, after) in updates {
+            self.write_balances(id, after);
+            self.write_position(id, series, Position::FLAT);
+        }
+        Ok(settlements)
+    }
+
     /// The balances of `id` after a change, without writing them. Fails if
     /// the account would end up with negative cash or underlying.
     fn balances_after(
@@ -197,6 +276,9 @@ mod tests {
     const BUYER: AccountId = AccountId::new(1);
     const SELLER: AccountId = AccountId::new(2);
     const SERIES: SeriesId = SeriesId::new(7);
+    /// Strike of the test series: 100.00.
+    const STRIKE: Price = Price::from_cents(10_000);
+
     /// Two accounts with 1,000.00 in cash and 10 units of underlying each.
     fn ledger() -> Ledger {
         let mut ledger = Ledger::default();
@@ -308,5 +390,80 @@ mod tests {
             ledger.deposit(ghost, Cash::from_cents(500), Quantity::ZERO),
             Err(LedgerError::UnknownAccount(ghost))
         );
+    }
+
+    #[test]
+    fn exercised_call_swaps_the_underlying_for_the_strike() {
+        let mut ledger = ledger();
+        trade(&mut ledger, 250, 4).unwrap();
+        let settlements = ledger
+            .settle_series(SERIES, OptionKind::Call, STRIKE, true)
+            .unwrap();
+        assert_eq!(settlements.len(), 2);
+
+        // Buyer: 1,000.00 - 10.00 premium - 4 * 100.00 strike, and 4 more units.
+        assert_eq!(balances(&ledger, BUYER), (59_000, 14));
+        // Seller: 1,000.00 + 10.00 premium + 4 * 100.00 strike, and 4 units less.
+        assert_eq!(balances(&ledger, SELLER), (141_000, 6));
+        assert!(ledger.account(BUYER).unwrap().positions.is_empty());
+        assert!(ledger.account(SELLER).unwrap().positions.is_empty());
+    }
+
+    #[test]
+    fn exercised_put_swaps_the_other_way() {
+        let mut ledger = ledger();
+        trade(&mut ledger, 250, 4).unwrap();
+        ledger
+            .settle_series(SERIES, OptionKind::Put, STRIKE, true)
+            .unwrap();
+        // The put buyer delivers the underlying and receives the strike.
+        assert_eq!(balances(&ledger, BUYER), (139_000, 6));
+        assert_eq!(balances(&ledger, SELLER), (61_000, 14));
+    }
+
+    #[test]
+    fn settlement_creates_and_destroys_nothing() {
+        let mut ledger = ledger();
+        trade(&mut ledger, 250, 4).unwrap();
+        let settlements = ledger
+            .settle_series(SERIES, OptionKind::Call, STRIKE, true)
+            .unwrap();
+        let cash: i64 = settlements.iter().map(|s| s.cash_flow.cents()).sum();
+        let received: u64 = settlements
+            .iter()
+            .map(|s| s.underlying_received.contracts())
+            .sum();
+        let delivered: u64 = settlements
+            .iter()
+            .map(|s| s.underlying_delivered.contracts())
+            .sum();
+        assert_eq!(cash, 0);
+        assert_eq!(received, delivered);
+    }
+
+    #[test]
+    fn unexercised_option_only_closes_positions() {
+        let mut ledger = ledger();
+        trade(&mut ledger, 250, 4).unwrap();
+        ledger
+            .settle_series(SERIES, OptionKind::Call, STRIKE, false)
+            .unwrap();
+        // Only the premium changed hands.
+        assert_eq!(balances(&ledger, BUYER), (99_000, 10));
+        assert_eq!(balances(&ledger, SELLER), (101_000, 10));
+        assert!(ledger.account(SELLER).unwrap().positions.is_empty());
+    }
+
+    #[test]
+    fn settlement_fails_whole_if_one_account_cannot_deliver() {
+        let mut ledger = ledger();
+        // 11 contracts: the seller only has 10 units to deliver.
+        trade(&mut ledger, 1, 11).unwrap();
+        let before = ledger.clone();
+        assert_eq!(
+            ledger.settle_series(SERIES, OptionKind::Call, Price::from_cents(100), true),
+            Err(LedgerError::InsufficientFunds(SELLER))
+        );
+        assert_eq!(ledger, before);
     }
 }
