@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::ops::{Add, Sub};
+use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 /// Largest price the exchange accepts (10 billion dollars, in cents).
@@ -197,6 +198,130 @@ impl TryFrom<Quantity> for Position {
     }
 }
 
+/// Seconds since the Unix epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Timestamp(u64);
+
+const SECONDS_PER_YEAR: f64 = 365.0 * 24.0 * 3600.0;
+
+impl Timestamp {
+    pub const fn from_secs(secs: u64) -> Self {
+        Self(secs)
+    }
+
+    pub fn secs(self) -> u64 {
+        self.0
+    }
+
+    /// Wall-clock time. The exchange never calls this itself: callers pass
+    /// `now` in, which keeps the core logic deterministic and testable.
+    pub fn now() -> Self {
+        match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(elapsed) => Self(elapsed.as_secs()),
+            // Only possible if the system clock is set before 1970.
+            Err(_) => Self(0),
+        }
+    }
+
+    pub fn plus_secs(self, secs: u64) -> Self {
+        Self(self.0.saturating_add(secs))
+    }
+
+    /// Time from `self` until `later`, as a fraction of a year. Zero if
+    /// `later` is already in the past.
+    pub fn years_until(self, later: Self) -> f64 {
+        later.0.saturating_sub(self.0) as f64 / SECONDS_PER_YEAR
+    }
+}
+
+// Identifiers. They are all integers underneath, but separate types stop an
+// `OrderId` from being passed where an `AccountId` is expected.
+
+/// Identifies an order for its whole life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct OrderId(u64);
+
+impl OrderId {
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for OrderId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Identifies a trading account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AccountId(u64);
+
+impl AccountId {
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for AccountId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Identifies one option series (kind + strike + expiry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SeriesId(u64);
+
+impl SeriesId {
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for SeriesId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Identifies an executed trade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TradeId(u64);
+
+impl TradeId {
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for TradeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +378,21 @@ mod tests {
             short.settlement_value(Price::from_cents(500)),
             Some(Cash::from_cents(-1_500))
         );
+    }
+
+    #[test]
+    fn timestamps_measure_years() {
+        let start = Timestamp::from_secs(0);
+        let one_year = start.plus_secs(365 * 24 * 3600);
+        assert!((start.years_until(one_year) - 1.0).abs() < 1e-12);
+        assert_eq!(one_year.years_until(start), 0.0);
+    }
+
+    #[test]
+    fn ids_display_as_plain_numbers() {
+        assert_eq!(OrderId::new(7).to_string(), "7");
+        assert_eq!(AccountId::new(8).to_string(), "8");
+        assert_eq!(SeriesId::new(9).to_string(), "9");
+        assert_eq!(TradeId::new(10).to_string(), "10");
     }
 }
